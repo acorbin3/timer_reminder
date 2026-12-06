@@ -149,6 +149,7 @@ Uses **Provider** pattern with ChangeNotifier:
 
 - **Bundle ID**: `com.backflippedstudios.timerreminder` (Android keeps `com.corbin.timer_reminder`), team `362XERNY5Q`, deployment target iOS 15
 - **App Store Connect**: app ID `6843784911`, store name "Timer Reminder: Meds & Water"; listing text and screenshots live in `store/appstore/`
+- The app uses the UIScene lifecycle (`UIApplicationSceneManifest` in `Info.plist`, plugins registered in `didInitializeImplicitFlutterEngine`). iOS 27 kills an app built with the iOS 27 SDK at launch without it; the iOS 26 simulators do not, so this only shows on a real device.
 - `AppDelegate.swift` sets the notification-centre delegate and the plugin registrant callback that `flutter_local_notifications` needs for taps and actions
 - Notifications use the bundled `ios/Runner/alarm.caf` (24 seconds; iOS caps notification sounds at 30) and the time-sensitive entitlement in `Runner.entitlements`
 - The silent "active alarm" notification sets `presentBanner: false`, otherwise iOS shows a banner over the alarm screen
