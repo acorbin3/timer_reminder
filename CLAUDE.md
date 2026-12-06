@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A Flutter application for managing medication reminders and water intake tracking, specifically designed for post-tonsillectomy care. The app supports recurring timers, background notifications, medication logging with notes, and customizable quiet hours.
 
-**Package**: `com.corbin.timer_reminder`
+**Package**: `com.corbin.timer_reminder` (Android), `com.backflippedstudios.timerreminder` (iOS)
 **Dart SDK**: ^3.8.1
 **Platforms**: Android, iOS, Linux, macOS, Windows, Web
 
@@ -144,6 +144,17 @@ Uses **Provider** pattern with ChangeNotifier:
 ### Notification Receivers
 - `ScheduledNotificationReceiver`: Handle scheduled notifications
 - `ScheduledNotificationBootReceiver`: Restore notifications after reboot
+
+## iOS Configuration
+
+- **Bundle ID**: `com.backflippedstudios.timerreminder` (Android keeps `com.corbin.timer_reminder`), team `362XERNY5Q`, deployment target iOS 15
+- **App Store Connect**: app ID `6843784911`, store name "Timer Reminder: Meds & Water"; listing text and screenshots live in `store/appstore/`
+- `AppDelegate.swift` sets the notification-centre delegate and the plugin registrant callback that `flutter_local_notifications` needs for taps and actions
+- Notifications use the bundled `ios/Runner/alarm.caf` (24 seconds; iOS caps notification sounds at 30) and the time-sensitive entitlement in `Runner.entitlements`
+- The silent "active alarm" notification sets `presentBanner: false`, otherwise iOS shows a banner over the alarm screen
+- `Podfile` sets `Pod::PICKER_MEDIA = false` and `Pod::PICKER_AUDIO = false`: without them `file_picker` links a photo picker and App Store Connect rejects the upload for a missing `NSPhotoLibraryUsageDescription`. The custom-sound picker uses the Files picker on iOS.
+- Workmanager is not set up on iOS (registration fails and is ignored); queued alerts cover it
+- With Xcode 27 and Flutter 3.44, `flutter build ios --simulator` fails in `lipo -verify_arch`. Build the simulator app with `xcodebuild ... -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=NO` instead. Device archives are not affected.
 
 ## Important Implementation Details
 

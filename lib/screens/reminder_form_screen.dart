@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -168,7 +170,14 @@ class _ReminderFormScreenState extends State<ReminderFormScreen> {
 
   Future<void> _pickSound() async {
     try {
-      final result = await FilePicker.platform.pickFiles(type: FileType.audio);
+      // On iOS, FileType.audio opens the music library, whose songs are
+      // mostly protected and cannot be played. Pick from Files instead.
+      final result = Platform.isIOS
+          ? await FilePicker.platform.pickFiles(
+              type: FileType.custom,
+              allowedExtensions: const ['mp3', 'm4a', 'wav', 'aac', 'caf'],
+            )
+          : await FilePicker.platform.pickFiles(type: FileType.audio);
       final path = result?.files.single.path;
       if (path != null) setState(() => _sound = path);
     } catch (e) {

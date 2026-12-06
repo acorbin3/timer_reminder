@@ -339,6 +339,8 @@ class NotificationService {
             presentAlert: true,
             presentBadge: true,
             presentSound: true,
+            // Bundled in the iOS app; iOS plays at most 30 seconds.
+            sound: 'alarm.caf',
             categoryIdentifier: _iosCategory,
             interruptionLevel: InterruptionLevel.timeSensitive,
           ),
@@ -426,6 +428,8 @@ class NotificationService {
           iOS: const DarwinNotificationDetails(
             // The alarm screen is already in front of the user.
             presentAlert: false,
+            presentBanner: false,
+            presentList: true,
             presentBadge: false,
             presentSound: false,
             categoryIdentifier: _iosCategory,
