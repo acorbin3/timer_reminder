@@ -12,6 +12,7 @@ WHAT IT DOES
 FOR MEDICATION
 
 • List the medicines for a reminder, such as Tylenol and Ibuprofen, and tap the one you took
+• Common medicine names are suggested as you type
 • The alarm shows what you took last time and when
 • History keeps every dose taken, skipped or snoozed, so you can look up what you took and when
 • Set a last day and the reminder stops when the course ends

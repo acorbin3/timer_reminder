@@ -146,6 +146,13 @@ Uses **Provider** pattern with ChangeNotifier:
 - `ScheduledNotificationReceiver`: Handle scheduled notifications
 - `ScheduledNotificationBootReceiver`: Restore notifications after reboot
 
+### Release signing and Play listing
+- Package `com.corbin.timer_reminder`, Play name "Timer Reminder: Meds & Water"
+- Release builds are signed with the upload key in `secrets/upload-keystore.jks` (alias `upload`), read through `android/key.properties`. Both are gitignored; without them a release build is debug-signed and Play rejects it.
+- Launcher icon: adaptive (`mipmap-anydpi-v26/ic_launcher.xml`, foreground and background PNGs) plus legacy PNGs
+- Play listing text and images live in `store/play/metadata/android/en-US/` (fastlane `upload_to_play_store` layout); raw captures in `store/play/captures/`
+- Build with `devlock build -- flutter build appbundle --release`; the same build number is used on both stores
+
 ## iOS Configuration
 
 - **Bundle ID**: `com.backflippedstudios.timerreminder` (Android keeps `com.corbin.timer_reminder`), team `362XERNY5Q`, deployment target iOS 15

@@ -1,0 +1,35 @@
+It is 2 a.m., three days after surgery. Your throat hurts, the last dose is wearing off, and you cannot remember whether you took the pain medicine at ten or at midnight, or which one it was.
+
+Timer Reminder was built for that week. You tell it "pain medicine, every 4 hours" and "water, every 30 minutes", and it keeps track for you. When a reminder is due, the alarm fills the screen and stays there until you answer it. Tap what you took and the clock starts again from that moment, so the next dose is counted from when you really took it.
+
+WHAT IT DOES
+
+• Repeating reminders at any interval: minutes, hours or days
+• A full-screen alarm with sound when the app is open, and a notification when it is not
+• Snooze or skip straight from the notification
+• Three answers: Taken, Snooze (5, 10 or 15 minutes) or Skip
+• A reminder you missed is still waiting when you open the app, with how long ago it was due
+
+FOR MEDICATION
+
+• List the medicines for a reminder, such as Tylenol and Ibuprofen, and tap the one you took
+• Common medicine names are suggested as you type
+• The alarm shows what you took last time and when
+• History keeps every dose taken, skipped or snoozed, so you can look up what you took and when
+• Set a last day and the reminder stops when the course ends
+
+FOR WATER AND EVERYTHING ELSE
+
+• Choose what happens if you do not respond: keep reminding, remind once, or remind once and pause
+• Turn history off for reminders that do not need a record
+• Pause a reminder and resume it later
+
+QUIET HOURS
+
+Set quiet hours for the whole app or for one reminder. A reminder that comes due overnight waits and alerts when quiet hours end.
+
+GOOD TO KNOW
+
+Timer Reminder is a reminder tool, not medical advice. Follow the instructions from your doctor or pharmacist. Your phone can delay or silence notifications, for example in Do Not Disturb or battery saver, so keep notifications and alarms allowed for the app.
+
+The app is free, with no ads, no account and no subscription. Your reminders and history are stored on your device and are never sent anywhere.
