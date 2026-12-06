@@ -83,7 +83,7 @@ When a reminder is due, you'll see a full-screen alarm with options:
 
 ### Dashboard Features
 
-- **Pull to Refresh**: Clears stuck alarms and reschedules notifications
+- **Pull to Refresh**: Reloads reminders and tops up queued notifications
 - **Pause/Resume**: Temporarily disable reminders
 - **Reset Timer**: Restart the countdown from now
 - **View History**: See all logged medication events

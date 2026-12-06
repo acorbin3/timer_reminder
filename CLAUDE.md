@@ -37,7 +37,7 @@ flutter analyze                # Run static analysis
 ### Project Structure
 ```
 lib/
-├── main.dart                  # App entry point, provider setup, alarm polling
+├── main.dart                  # App entry point, theme, provider and coordinator setup
 ├── models/                    # Data models
 │   ├── reminder.dart          # Reminder model with quiet hours support
 │   ├── reminder_type.dart     # Reminder categories and types
@@ -46,7 +46,9 @@ lib/
 ├── services/                  # Business logic services
 │   ├── database_service.dart  # SQLite database operations
 │   ├── notification_service.dart # Notification scheduling
-│   ├── reminder_service.dart  # Reminder logic and background tasks
+│   ├── reminder_service.dart  # Reminder actions (taken/skip/snooze) and background task
+│   ├── schedule_calculator.dart # Pure timing rules: due time, quiet hours, queued alerts
+│   ├── alarm_coordinator.dart # Shows the alarm screen when something is due; routes notification actions
 │   └── alarm_sound_service.dart # Alarm sound playback
 ├── providers/                 # State management
 │   └── reminder_provider.dart # App-wide state with ChangeNotifier
@@ -56,7 +58,8 @@ lib/
 │   ├── reminder_form_screen.dart # Add/edit reminders
 │   ├── history_screen.dart    # View all medication logs
 │   └── settings_screen.dart   # App settings
-└── widgets/                   # Reusable components
+├── utils/formatters.dart      # Interval, countdown and time formatting
+└── widgets/                   # Reusable components (medication chips, log icons)
 ```
 
 ### Key Dependencies
@@ -89,37 +92,39 @@ lib/
 
 ### Services
 
+**ScheduleCalculator**: every timing rule, with no I/O (unit tested in `test/schedule_calculator_test.dart`)
+- `dueTime()`: `snoozedUntil`, else `lastTriggered + interval`, pushed out of quiet hours; null if paused or past the end date. A time in the past means "due and waiting".
+- `isDueNow()`: due and not currently in quiet hours
+- `upcomingAlerts()`: the future alert times to queue with the OS
+- Quiet hours: the reminder's own if both ends are set, otherwise the global ones from settings
+
 **DatabaseService**: SQLite database operations
 - CRUD operations for reminders, types, and logs
-- Optimized queries with indexes
-- Foreign key constraints for data integrity
+- Foreign keys are not enforced by sqflite, so `deleteReminder` deletes the logs itself
 
-**NotificationService**: Handle all notification operations
-- Schedule recurring notifications via `scheduleReminder()`
-- Show immediate notifications via `showImmediateNotification()` (for foreground alarms)
-- Custom notification channels per reminder type
-- Actions: mark taken, skip, snooze (5/10/15 min)
-- Quiet hours support
+**NotificationService**: all notification operations
+- `syncReminder()` queues a reminder's upcoming alerts (ids `reminderId * 10 + slot`)
+- `showActiveAlarm()` shows a silent notification while the alarm screen is up (separate silent channel, because Android takes sound from the channel)
+- Actions: mark taken (opens the app), snooze 5/10/15 and skip (handled in a background isolate by `notificationTapBackground`, which writes to the database and pings the running app through an `IsolateNameServer` port)
 
-**ReminderService**: Business logic for reminders
-- Background task management with Workmanager
-- Check and schedule reminders every 15 minutes
-- Handle notification actions
-- Water reminder behavior logic
-- `markAwaitingAcknowledgment()` / `clearAwaitingAcknowledgment()` for alarm state
-- `clearAllAwaitingAcknowledgments()` for manual reset via pull-to-refresh
+**ReminderService**: reminder actions
+- `markReminderTaken`, `skipReminder`, `snoozeReminder`, `restartTimer`, `setActive`, `restore` (undo)
+- Each one updates the database and re-queues that reminder's alerts
+- Workmanager task every 15 minutes tops up queued alerts without cancelling ones on screen
+
+**AlarmCoordinator**: foreground alarm
+- Checks once a second (only while the app is resumed) and shows `AlarmScreen` for the longest-waiting due reminder, one at a time
+- Handles notification taps/actions and the app-launch action
 
 **AlarmSoundService**: Alarm audio playback
-- Play/stop alarm sounds using audioplayers package
-- Looping playback until acknowledged
+- Loops until stopped; plays the reminder's custom sound file if set, else the bundled one
 
 ### State Management
 
 Uses **Provider** pattern with ChangeNotifier:
 - `ReminderProvider`: Central state management
-- Exposes reminders, logs, and reminder types
-- Methods for CRUD operations
-- Computed properties for active/inactive reminders
+- Exposes reminders, logs, reminder types and settings
+- `hasLoaded` is false only until the first load; reloads never blank the UI
 
 ## Android Configuration
 
@@ -144,39 +149,32 @@ Uses **Provider** pattern with ChangeNotifier:
 
 ### Alarm System Architecture
 
-The app uses a dual-alert system for maximum reliability:
+A reminder is **due** from its due time until the user answers it (taken, skip or snooze). There is no time window and no "awaiting acknowledgment" flag: due-ness is derived from `lastTriggered`/`snoozedUntil`, so an alarm missed while the app was closed shows as soon as the app opens. (The `awaitingAcknowledgment` column still exists in the database but is unused.)
 
 **In-App Alarm (Foreground)**:
-- 1-second polling timer in `main.dart` checks for due reminders
-- Shows full-screen `AlarmScreen` with sound, actions, and elapsed time
-- Fires immediate notification via `showImmediateNotification()` for notification shade
-- Uses `_shownAlarms` Set and `AlarmScreen._activeAlarmScreens` to prevent duplicates
+- `AlarmCoordinator` shows the full-screen `AlarmScreen` with looping sound
+- The screen cannot be backed out of; it closes itself if the reminder is answered elsewhere
+- The sounding OS notification is swapped for a silent one while it is up
 
 **OS Notification (Background)**:
-- Scheduled via `zonedSchedule()` for when app is closed
-- Full-screen intent for high-priority alarms
-- Action buttons handled via notification callbacks
-
-**Awaiting Acknowledgment Flag**:
-- Set when alarm fires, prevents re-triggering until user responds
-- Cleared automatically when user takes action (mark taken, skip, snooze)
-- Cleared if alarm screen dismissed without action (allows re-trigger)
-- Can be manually cleared via pull-to-refresh on dashboard
+- Queued ahead with `zonedSchedule()`, full-screen intent
+- "Keep reminding" reminders queue the next 6 alerts, each timing out when the next arrives; the other behaviours queue one
 
 ### Quiet Hours Implementation
 - Custom `QuietTime` class (not Flutter's TimeOfDay) to avoid naming conflicts
 - Handles overnight quiet hours (e.g., 10pm-6am spans midnight)
-- Reminders automatically skip quiet hours
+- A reminder that comes due in quiet hours alerts when they end
+- Global quiet hours (Settings) apply to reminders without their own
 
 ### Water Reminder Behaviors
-1. **Continuous**: Keep reminding at set intervals regardless of acknowledgment
-2. **Reset on Check**: Reset timer when marked as taken (next reminder is interval from now)
-3. **Pause Until Resumed**: Stop after acknowledgment, requires manual resume
+Shown in the form as "If I don't respond". Responding always restarts the timer from now.
+1. **Continuous** ("Keep reminding me"): alert again every interval until answered
+2. **Reset on Check** ("Remind me once"): one alert, then wait
+3. **Pause Until Resumed** ("Remind me once, then pause"): pauses itself when marked taken
 
 ### Background Tasks
-- Workmanager checks active reminders every 15 minutes
-- Schedules notifications for upcoming reminders
-- Handles quiet hours and end dates
+- Workmanager tops up queued alerts every 15 minutes (Android)
+- Registration failures are ignored; queued alerts cover the app without it
 
 ### Alarm Screen & Notification Actions
 Users can interact via the full-screen alarm or notification:
@@ -185,10 +183,9 @@ Users can interact via the full-screen alarm or notification:
 - **Snooze**: Delay for 5, 10, or 15 minutes
 
 The alarm screen displays:
-- Elapsed time since alarm was due (chronometer)
-- How long the alarm screen has been open
-- Last medication taken (if tracking enabled)
-- Medication options checkboxes (if configured)
+- How long ago the reminder was due
+- When it was last taken (if tracking enabled)
+- Medication option chips (if configured), with what was taken last time
 
 ### History Tracking
 - Optional per-reminder (some reminders don't need history)

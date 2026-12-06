@@ -1,49 +1,189 @@
-import 'dart:typed_data';
+import 'dart:convert';
 import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:timezone/data/latest_all.dart' as tz;
+import 'package:timezone/data/latest_all.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
+
+import '../models/app_settings.dart';
 import '../models/reminder.dart';
 import '../models/reminder_type.dart';
+import 'reminder_service.dart';
+import 'schedule_calculator.dart';
+
+enum ReminderAction { open, taken, skip, snooze }
+
+/// What the user did with a notification.
+class NotificationEvent {
+  final int reminderId;
+  final ReminderAction action;
+  final int snoozeMinutes;
+
+  const NotificationEvent(
+    this.reminderId,
+    this.action, {
+    this.snoozeMinutes = 0,
+  });
+
+  /// Reads a plugin response. Returns null if the payload is unusable.
+  static NotificationEvent? fromResponse(NotificationResponse response) {
+    final reminderId = parseReminderId(response.payload);
+    if (reminderId == null) return null;
+    return fromAction(reminderId, response.actionId);
+  }
+
+  static NotificationEvent fromAction(int reminderId, String? actionId) {
+    if (actionId == NotificationService.actionTaken) {
+      return NotificationEvent(reminderId, ReminderAction.taken);
+    }
+    if (actionId == NotificationService.actionSkip) {
+      return NotificationEvent(reminderId, ReminderAction.skip);
+    }
+    if (actionId != null && actionId.startsWith('snooze_')) {
+      final minutes = int.tryParse(actionId.substring('snooze_'.length));
+      if (minutes != null && minutes > 0) {
+        return NotificationEvent(
+          reminderId,
+          ReminderAction.snooze,
+          snoozeMinutes: minutes,
+        );
+      }
+    }
+    return NotificationEvent(reminderId, ReminderAction.open);
+  }
+
+  /// Payloads are JSON (`{"r": 12}`). Older builds wrote `12|3|Title|...`.
+  static int? parseReminderId(String? payload) {
+    if (payload == null || payload.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(payload);
+      if (decoded is Map && decoded['r'] is int) return decoded['r'] as int;
+      if (decoded is int) return decoded;
+    } on FormatException {
+      // Not JSON: fall through to the legacy format.
+    }
+    return int.tryParse(payload.split('|').first);
+  }
+}
+
+/// Name of the port the running app listens on for changes made by a
+/// notification action that was handled in the background isolate.
+const String reminderChangedPortName = 'timer_reminder.reminder_changed';
+
+/// Handles action buttons that do not open the app (Snooze, Skip). The plugin
+/// runs this in a separate isolate, so it writes to the database directly and
+/// then tells the running app (if any) to reload.
+@pragma('vm:entry-point')
+Future<void> notificationTapBackground(NotificationResponse response) async {
+  final event = NotificationEvent.fromResponse(response);
+  if (event == null || event.action == ReminderAction.open) return;
+  try {
+    WidgetsFlutterBinding.ensureInitialized();
+    await ReminderService.instance.applyEvent(event);
+  } catch (e) {
+    debugPrint('[NOTIFICATION] Background action failed: $e');
+  }
+  IsolateNameServer.lookupPortByName(reminderChangedPortName)
+      ?.send(event.reminderId);
+}
 
 class NotificationService {
   static final NotificationService instance = NotificationService._init();
-  final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
+  final FlutterLocalNotificationsPlugin _plugin =
+      FlutterLocalNotificationsPlugin();
 
   NotificationService._init();
 
+  static const String actionTaken = 'mark_taken';
+  static const String actionSkip = 'skip';
+
+  static const String _alarmChannelId = 'alarm_channel';
+  static const String _alarmChannelName = 'Alarm Reminders';
+  static const String _activeChannelId = 'active_alarm_channel';
+  static const String _activeChannelName = 'Alarm in progress';
+  static const String _iosCategory = 'reminder_actions';
+
+  /// Each reminder owns ten notification ids: [ScheduleCalculator
+  /// .maxQueuedAlerts] queued alerts, plus one for the alarm showing in-app.
+  static const int _idsPerReminder = 10;
+  static const int _activeSlot = 9;
+
+  static int _notificationId(int reminderId, int slot) =>
+      reminderId * _idsPerReminder + slot;
+
+  /// Called on the main isolate when the user taps a notification or one of
+  /// its actions that opens the app.
+  static void Function(NotificationEvent event)? onEvent;
+
+  bool _timeZonesReady = false;
+  bool _initialized = false;
+
+  void _ensureTimeZones() {
+    if (_timeZonesReady) return;
+    tz_data.initializeTimeZones();
+    _timeZonesReady = true;
+  }
+
+  AndroidFlutterLocalNotificationsPlugin? get _android =>
+      _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+
+  IOSFlutterLocalNotificationsPlugin? get _ios =>
+      _plugin.resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin>();
+
   Future<void> initialize() async {
-    tz.initializeTimeZones();
+    if (_initialized) return;
+    _ensureTimeZones();
 
-    const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
-    const iosSettings = DarwinInitializationSettings(
-      requestAlertPermission: true,
-      requestBadgePermission: true,
-      requestSoundPermission: true,
+    const androidSettings =
+        AndroidInitializationSettings('@mipmap/ic_launcher');
+    final iosSettings = DarwinInitializationSettings(
+      // Asked for later, once the UI is on screen.
+      requestAlertPermission: false,
+      requestBadgePermission: false,
+      requestSoundPermission: false,
+      notificationCategories: [
+        DarwinNotificationCategory(
+          _iosCategory,
+          actions: [
+            // Foreground actions are delivered to the running app, so they
+            // need no background isolate set-up in the AppDelegate.
+            DarwinNotificationAction.plain(
+              actionTaken,
+              'Mark as Taken',
+              options: {DarwinNotificationActionOption.foreground},
+            ),
+            DarwinNotificationAction.plain(
+              'snooze_10',
+              'Snooze 10 min',
+              options: {DarwinNotificationActionOption.foreground},
+            ),
+            DarwinNotificationAction.plain(
+              actionSkip,
+              'Skip',
+              options: {DarwinNotificationActionOption.foreground},
+            ),
+          ],
+        ),
+      ],
     );
 
-    const initSettings = InitializationSettings(
-      android: androidSettings,
-      iOS: iosSettings,
-    );
-
-    await _notifications.initialize(
-      initSettings,
-      onDidReceiveNotificationResponse: _onNotificationTapped,
+    await _plugin.initialize(
+      InitializationSettings(android: androidSettings, iOS: iosSettings),
+      onDidReceiveNotificationResponse: _onResponse,
       onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
     );
 
-    // Create high-priority notification channel for alarms
-    final androidImpl = _notifications.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
-
-    if (androidImpl != null) {
-      print('[NOTIFICATION] Creating alarm notification channel');
-      await androidImpl.createNotificationChannel(
+    final android = _android;
+    if (android != null) {
+      await android.createNotificationChannel(
         AndroidNotificationChannel(
-          'alarm_channel',
-          'Alarm Reminders',
-          description: 'High priority alarm notifications',
+          _alarmChannelId,
+          _alarmChannelName,
+          description: 'Alerts when a reminder is due',
           importance: Importance.max,
           playSound: true,
           sound: const RawResourceAndroidNotificationSound('alarm_sound'),
@@ -55,348 +195,281 @@ class NotificationService {
           audioAttributesUsage: AudioAttributesUsage.alarm,
         ),
       );
+      // Android takes sound from the channel, not the notification, so the
+      // notification that accompanies the in-app alarm needs a silent channel
+      // or the alarm would sound twice.
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _activeChannelId,
+          _activeChannelName,
+          description: 'Shown while an alarm is ringing in the app',
+          importance: Importance.low,
+          playSound: false,
+          enableVibration: false,
+        ),
+      );
+    }
+    _initialized = true;
+  }
+
+  void _onResponse(NotificationResponse response) {
+    final event = NotificationEvent.fromResponse(response);
+    if (event != null) onEvent?.call(event);
+  }
+
+  /// The action the app was launched with, if a notification started it.
+  Future<NotificationEvent?> launchEvent() async {
+    try {
+      final details = await _plugin.getNotificationAppLaunchDetails();
+      final response = details?.notificationResponse;
+      if (details == null || !details.didNotificationLaunchApp) return null;
+      if (response == null) return null;
+      return NotificationEvent.fromResponse(response);
+    } catch (e) {
+      debugPrint('[NOTIFICATION] Could not read launch details: $e');
+      return null;
     }
   }
 
   Future<bool> requestPermissions() async {
-    final androidImpl = _notifications.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
-    final iosImpl = _notifications.resolvePlatformSpecificImplementation<
-        IOSFlutterLocalNotificationsPlugin>();
-
-    bool? androidGranted;
-    bool? iosGranted;
-
-    if (androidImpl != null) {
-      androidGranted = await androidImpl.requestNotificationsPermission();
-    }
-
-    if (iosImpl != null) {
-      iosGranted = await iosImpl.requestPermissions(
+    try {
+      final android = await _android?.requestNotificationsPermission();
+      final ios = await _ios?.requestPermissions(
         alert: true,
         badge: true,
         sound: true,
       );
-    }
-
-    return (androidGranted ?? true) && (iosGranted ?? true);
-  }
-
-  static Function(int reminderId)? onMarkTaken;
-  static Function(int reminderId)? onSkip;
-  static Function(int reminderId, int minutes)? onSnooze;
-  static Function(int reminderId, String title, String? description, DateTime? triggerTime)? onShowAlarm;
-
-  @pragma('vm:entry-point')
-  static void notificationTapBackground(NotificationResponse response) {
-    print('[NOTIFICATION BACKGROUND] Notification tapped in background!');
-    final payload = response.payload;
-    if (payload == null) return;
-
-    print('[NOTIFICATION BACKGROUND] Payload: $payload');
-    final parts = payload.split('|');
-    final reminderId = int.parse(parts[0]);
-    final title = parts.length > 2 ? parts[2] : 'Reminder';
-    final description = parts.length > 3 ? parts[3] : null;
-    final triggerTime = parts.length > 4
-      ? DateTime.fromMillisecondsSinceEpoch(int.parse(parts[4]))
-      : null;
-
-    print('[NOTIFICATION BACKGROUND] Triggering alarm for $title');
-    print('[NOTIFICATION BACKGROUND] Trigger time from payload: $triggerTime');
-    if (triggerTime != null) {
-      print('[NOTIFICATION BACKGROUND] Time difference: ${DateTime.now().difference(triggerTime).inSeconds} seconds');
-    }
-    onShowAlarm?.call(reminderId, title, description, triggerTime);
-  }
-
-  void _onNotificationTapped(NotificationResponse response) async {
-    print('[NOTIFICATION] Notification tapped!');
-    final payload = response.payload;
-    if (payload == null) {
-      print('[NOTIFICATION] No payload in notification');
-      return;
-    }
-
-    print('[NOTIFICATION] Payload: $payload');
-    final parts = payload.split('|');
-    final action = response.actionId;
-    final reminderId = int.parse(parts[0]);
-
-    print('[NOTIFICATION] Action: $action, Reminder ID: $reminderId');
-
-    if (action == 'mark_taken') {
-      print('[NOTIFICATION] Calling onMarkTaken');
-      onMarkTaken?.call(reminderId);
-    } else if (action == 'skip') {
-      print('[NOTIFICATION] Calling onSkip');
-      onSkip?.call(reminderId);
-    } else if (action?.startsWith('snooze_') == true) {
-      final minutes = int.parse(action!.split('_')[1]);
-      print('[NOTIFICATION] Calling onSnooze with $minutes minutes');
-      onSnooze?.call(reminderId, minutes);
-    } else {
-      // No action means notification was tapped - show full screen alarm
-      final title = parts.length > 2 ? parts[2] : 'Reminder';
-      final description = parts.length > 3 ? parts[3] : null;
-      final triggerTime = parts.length > 4
-        ? DateTime.fromMillisecondsSinceEpoch(int.parse(parts[4]))
-        : null;
-      print('[NOTIFICATION] Calling onShowAlarm for "$title"');
-      print('[NOTIFICATION] Trigger time from payload: $triggerTime');
-      print('[NOTIFICATION] Current time: ${DateTime.now()}');
-      if (triggerTime != null) {
-        print('[NOTIFICATION] Time difference: ${DateTime.now().difference(triggerTime).inSeconds} seconds');
-      }
-      onShowAlarm?.call(reminderId, title, description, triggerTime);
+      return (android ?? true) && (ios ?? true);
+    } catch (e) {
+      debugPrint('[NOTIFICATION] Permission request failed: $e');
+      return false;
     }
   }
 
-  Future<void> scheduleReminder(Reminder reminder, ReminderType type) async {
-    print('[NOTIFICATION] ========================================');
-    print('[NOTIFICATION] Scheduling reminder ${reminder.id} (${reminder.title})');
-    await cancelReminder(reminder.id!);
-
-    final now = DateTime.now();
-    print('[NOTIFICATION] Current time: $now');
-
-    // Don't schedule if reminder is awaiting acknowledgment from user
-    if (reminder.awaitingAcknowledgment) {
-      print('[NOTIFICATION] Reminder ${reminder.id} is awaiting acknowledgment, not scheduling new alarm');
-      return;
-    }
-
-    if (!reminder.shouldTrigger(now)) {
-      print('[NOTIFICATION] Reminder should not trigger now, skipping');
-      return;
-    }
-
-    final nextTrigger = _calculateNextTrigger(reminder, now);
-    if (nextTrigger == null) {
-      print('[NOTIFICATION] No next trigger calculated, skipping');
-      print('[NOTIFICATION] ========================================');
-      return;
-    }
-
-    final secondsUntilTrigger = nextTrigger.difference(now).inSeconds;
-    print('[NOTIFICATION] Last triggered: ${reminder.lastTriggered}');
-    print('[NOTIFICATION] Interval: ${reminder.intervalSeconds} seconds');
-    print('[NOTIFICATION] Next trigger: $nextTrigger');
-    print('[NOTIFICATION] Time until trigger: $secondsUntilTrigger seconds (${(secondsUntilTrigger / 60).toStringAsFixed(1)} minutes)');
-
-    final androidDetails = AndroidNotificationDetails(
-      'alarm_channel', // Use dedicated alarm channel
-      'Alarm Reminders',
-      channelDescription: 'High priority alarm notifications',
-      importance: Importance.max,
-      priority: Priority.max,
-      color: type.color != null ? _parseColor(type.color!) : null,
-      fullScreenIntent: true,
-      category: AndroidNotificationCategory.alarm,
-      visibility: NotificationVisibility.public,
-      playSound: true,
-      sound: const RawResourceAndroidNotificationSound('alarm_sound'),
-      enableVibration: true,
-      vibrationPattern: Int64List.fromList([0, 1000, 500, 1000]), // Continuous vibration pattern
-      autoCancel: false,
-      ongoing: true,
-      audioAttributesUsage: AudioAttributesUsage.alarm,
-      channelShowBadge: true,
-      timeoutAfter: null, // Don't auto-dismiss
-      // Show chronometer counting up from when alarm was due
-      when: nextTrigger.millisecondsSinceEpoch,
-      showWhen: true,
-      usesChronometer: true,
-      chronometerCountDown: false, // Count up, not down
-      actions: <AndroidNotificationAction>[
-        const AndroidNotificationAction(
-          'mark_taken',
-          'Mark as Taken',
-          showsUserInterface: true,
-        ),
-        const AndroidNotificationAction(
-          'snooze_5',
-          'Snooze 5 min',
-        ),
-        const AndroidNotificationAction(
-          'snooze_10',
-          'Snooze 10 min',
-        ),
-        const AndroidNotificationAction(
-          'snooze_15',
-          'Snooze 15 min',
-        ),
-        const AndroidNotificationAction(
-          'skip',
-          'Skip',
-        ),
-      ],
-    );
-
-    const iosDetails = DarwinNotificationDetails(
-      presentAlert: true,
-      presentBadge: true,
-      presentSound: true,
-    );
-
-    final details = NotificationDetails(
-      android: androidDetails,
-      iOS: iosDetails,
-    );
-
-    await _notifications.zonedSchedule(
-      reminder.id!,
-      reminder.title,
-      reminder.description ?? type.name,
-      tz.TZDateTime.from(nextTrigger, tz.local),
-      details,
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      uiLocalNotificationDateInterpretation:
-          UILocalNotificationDateInterpretation.absoluteTime,
-      payload: '${reminder.id}|${type.id}|${reminder.title}|${reminder.description ?? ""}|${nextTrigger.millisecondsSinceEpoch}',
-      matchDateTimeComponents: null,
-    );
-
-    print('[NOTIFICATION] ✓ Notification scheduled for ${reminder.title} at $nextTrigger');
-    print('[NOTIFICATION] ========================================');
-  }
-
-  /// Show a notification immediately (used when alarm screen shows in foreground)
-  /// This notification complements the in-app alarm screen - no fullScreenIntent needed
-  Future<void> showImmediateNotification(Reminder reminder, ReminderType type, DateTime triggerTime) async {
-    print('[NOTIFICATION] ========================================');
-    print('[NOTIFICATION] Showing IMMEDIATE notification for ${reminder.id} (${reminder.title})');
-
-    final androidDetails = AndroidNotificationDetails(
-      'alarm_channel',
-      'Alarm Reminders',
-      channelDescription: 'High priority alarm notifications',
-      importance: Importance.max,
-      priority: Priority.max,
-      color: type.color != null ? _parseColor(type.color!) : null,
-      fullScreenIntent: false, // Don't use fullScreenIntent - alarm screen is already showing
-      category: AndroidNotificationCategory.alarm,
-      visibility: NotificationVisibility.public,
-      playSound: false, // Don't play sound - alarm screen already plays it
-      enableVibration: false, // Don't vibrate - alarm screen handles this
-      autoCancel: false,
-      ongoing: true,
-      audioAttributesUsage: AudioAttributesUsage.alarm,
-      channelShowBadge: true,
-      when: triggerTime.millisecondsSinceEpoch,
-      showWhen: true,
-      usesChronometer: true,
-      chronometerCountDown: false,
-      actions: <AndroidNotificationAction>[
-        const AndroidNotificationAction(
-          'mark_taken',
-          'Mark as Taken',
-          showsUserInterface: true,
-        ),
-        const AndroidNotificationAction(
-          'snooze_5',
-          'Snooze 5 min',
-        ),
-        const AndroidNotificationAction(
-          'skip',
-          'Skip',
-        ),
-      ],
-    );
-
-    const iosDetails = DarwinNotificationDetails(
-      presentAlert: true,
-      presentBadge: true,
-      presentSound: true,
-      interruptionLevel: InterruptionLevel.timeSensitive,
-    );
-
-    final details = NotificationDetails(
-      android: androidDetails,
-      iOS: iosDetails,
-    );
-
-    // Use show() for immediate notification instead of zonedSchedule()
-    await _notifications.show(
-      reminder.id!,
-      reminder.title,
-      reminder.description ?? type.name,
-      details,
-      payload: '${reminder.id}|${type.id}|${reminder.title}|${reminder.description ?? ""}|${triggerTime.millisecondsSinceEpoch}',
-    );
-
-    print('[NOTIFICATION] ✓ Immediate notification shown for ${reminder.title}');
-    print('[NOTIFICATION] ========================================');
-  }
-
-  DateTime? _calculateNextTrigger(Reminder reminder, DateTime now) {
-    if (reminder.lastTriggered == null) {
-      return now.add(Duration(seconds: reminder.intervalSeconds));
-    }
-
-    var nextTrigger = reminder.lastTriggered!.add(
-      Duration(seconds: reminder.intervalSeconds),
-    );
-
-    // For resetOnCheck behavior: if the alarm time has passed, don't auto-schedule the next one
-    // Wait for user to mark as taken, which will reset lastTriggered to NOW
-    if (reminder.waterBehavior == WaterReminderBehavior.resetOnCheck) {
-      if (nextTrigger.isBefore(now) || nextTrigger.isAtSameMomentAs(now)) {
-        print('[NOTIFICATION] resetOnCheck: alarm time passed, waiting for user to mark as taken');
-        return null;
-      }
-      // If nextTrigger is in the future, schedule it normally
-    } else {
-      // For other behaviors: skip past missed alarms to find the next future trigger
-      while (nextTrigger.isBefore(now)) {
-        nextTrigger = nextTrigger.add(Duration(seconds: reminder.intervalSeconds));
-      }
-    }
-
-    if (reminder.isInQuietHours(nextTrigger)) {
-      nextTrigger = _skipQuietHours(reminder, nextTrigger);
-    }
-
-    if (reminder.endDate != null && nextTrigger.isAfter(reminder.endDate!)) {
-      return null;
-    }
-
-    return nextTrigger;
-  }
-
-  DateTime _skipQuietHours(Reminder reminder, DateTime time) {
-    if (reminder.quietHoursEnd == null) return time;
-
-    final endTime = reminder.quietHoursEnd!;
-    return DateTime(
-      time.year,
-      time.month,
-      time.day,
-      endTime.hour,
-      endTime.minute,
-    );
-  }
-
-  Color? _parseColor(String colorString) {
+  /// Whether the OS will show this app's notifications. True when unknown.
+  Future<bool> areNotificationsEnabled() async {
     try {
-      final hex = colorString.replaceAll('#', '');
-      if (hex.length == 6) {
-        return Color(int.parse('FF$hex', radix: 16));
-      } else if (hex.length == 8) {
-        return Color(int.parse(hex, radix: 16));
+      final android = _android;
+      if (android != null) {
+        return await android.areNotificationsEnabled() ?? true;
+      }
+      final ios = _ios;
+      if (ios != null) {
+        return (await ios.checkPermissions())?.isEnabled ?? true;
       }
     } catch (e) {
-      return null;
+      debugPrint('[NOTIFICATION] Could not check permission: $e');
     }
-    return null;
+    return true;
   }
 
+  static String _payload(Reminder reminder, DateTime due) =>
+      jsonEncode({'r': reminder.id, 't': due.millisecondsSinceEpoch});
+
+  static String _body(Reminder reminder, ReminderType? type) {
+    final description = reminder.description;
+    if (description != null && description.isNotEmpty) return description;
+    return type?.name ?? 'Reminder due';
+  }
+
+  /// Android shows at most three actions, and truncates long labels.
+  static const List<AndroidNotificationAction> _androidActions = [
+    // Opens the app so medication options can be picked if there are any.
+    AndroidNotificationAction(
+      actionTaken,
+      'Taken',
+      showsUserInterface: true,
+      cancelNotification: false,
+    ),
+    AndroidNotificationAction('snooze_10', 'Snooze 10m'),
+    AndroidNotificationAction(actionSkip, 'Skip'),
+  ];
+
+  /// Replaces the reminder's queued alerts with the ones it needs now.
+  ///
+  /// With [cancelExisting] false nothing is removed first, so an alert that
+  /// is already on screen and unanswered stays there. Use that for
+  /// background top-ups.
+  Future<void> syncReminder(
+    Reminder reminder,
+    ReminderType? type, {
+    AppSettings? settings,
+    bool cancelExisting = true,
+  }) async {
+    final reminderId = reminder.id;
+    if (reminderId == null) return;
+    try {
+      if (cancelExisting) await cancelReminder(reminderId);
+
+      final now = DateTime.now();
+      final alerts =
+          ScheduleCalculator.upcomingAlerts(reminder, now, settings: settings);
+      if (alerts.isEmpty) return;
+
+      _ensureTimeZones();
+      final repeats = reminder.behavior == WaterReminderBehavior.continuous;
+
+      for (var slot = 0; slot < alerts.length; slot++) {
+        final at = alerts[slot];
+        final isLast = slot == alerts.length - 1;
+        final details = NotificationDetails(
+          android: AndroidNotificationDetails(
+            _alarmChannelId,
+            _alarmChannelName,
+            channelDescription: 'Alerts when a reminder is due',
+            importance: Importance.max,
+            priority: Priority.max,
+            color: _parseColor(type?.color),
+            fullScreenIntent: true,
+            category: AndroidNotificationCategory.alarm,
+            visibility: NotificationVisibility.public,
+            autoCancel: false,
+            ongoing: true,
+            audioAttributesUsage: AudioAttributesUsage.alarm,
+            // A repeat alert goes away when the next one arrives, so an
+            // unanswered reminder shows one notification rather than a pile.
+            timeoutAfter:
+                repeats && !isLast ? reminder.intervalSeconds * 1000 : null,
+            when: at.millisecondsSinceEpoch,
+            showWhen: true,
+            usesChronometer: true,
+            actions: _androidActions,
+          ),
+          iOS: const DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+            categoryIdentifier: _iosCategory,
+            interruptionLevel: InterruptionLevel.timeSensitive,
+          ),
+        );
+        await _schedule(
+          _notificationId(reminderId, slot),
+          reminder.title,
+          _body(reminder, type),
+          at,
+          details,
+          _payload(reminder, at),
+        );
+      }
+    } catch (e) {
+      // A scheduling failure must never block marking a reminder as taken.
+      debugPrint('[NOTIFICATION] Could not schedule ${reminder.title}: $e');
+    }
+  }
+
+  Future<void> _schedule(
+    int id,
+    String title,
+    String body,
+    DateTime at,
+    NotificationDetails details,
+    String payload,
+  ) async {
+    // The instant is what matters; tz.UTC avoids needing the device zone name.
+    final when = tz.TZDateTime.from(at, tz.UTC);
+    Future<void> schedule(AndroidScheduleMode mode) => _plugin.zonedSchedule(
+          id,
+          title,
+          body,
+          when,
+          details,
+          androidScheduleMode: mode,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          payload: payload,
+        );
+    try {
+      await schedule(AndroidScheduleMode.exactAllowWhileIdle);
+    } catch (e) {
+      // Exact alarms can be refused by the OS; a slightly late alert is
+      // better than none.
+      debugPrint('[NOTIFICATION] Exact schedule failed ($e), using inexact');
+      await schedule(AndroidScheduleMode.inexactAllowWhileIdle);
+    }
+  }
+
+  /// Silent notification shown while the alarm screen is up, so the reminder
+  /// is also visible (with its actions) in the notification shade.
+  Future<void> showActiveAlarm(
+    Reminder reminder,
+    ReminderType? type,
+    DateTime due,
+  ) async {
+    final reminderId = reminder.id;
+    if (reminderId == null) return;
+    try {
+      await _plugin.show(
+        _notificationId(reminderId, _activeSlot),
+        reminder.title,
+        _body(reminder, type),
+        NotificationDetails(
+          android: AndroidNotificationDetails(
+            _activeChannelId,
+            _activeChannelName,
+            channelDescription: 'Shown while an alarm is ringing in the app',
+            importance: Importance.low,
+            priority: Priority.low,
+            color: _parseColor(type?.color),
+            category: AndroidNotificationCategory.alarm,
+            visibility: NotificationVisibility.public,
+            playSound: false,
+            enableVibration: false,
+            autoCancel: false,
+            ongoing: true,
+            onlyAlertOnce: true,
+            when: due.millisecondsSinceEpoch,
+            showWhen: true,
+            usesChronometer: true,
+            actions: _androidActions,
+          ),
+          iOS: const DarwinNotificationDetails(
+            // The alarm screen is already in front of the user.
+            presentAlert: false,
+            presentBadge: false,
+            presentSound: false,
+            categoryIdentifier: _iosCategory,
+          ),
+        ),
+        payload: _payload(reminder, due),
+      );
+    } catch (e) {
+      debugPrint('[NOTIFICATION] Could not show active alarm: $e');
+    }
+  }
+
+  Future<void> cancelActiveAlarm(int reminderId) async {
+    try {
+      await _plugin.cancel(_notificationId(reminderId, _activeSlot));
+    } catch (e) {
+      debugPrint('[NOTIFICATION] Could not cancel active alarm: $e');
+    }
+  }
+
+  static Color? _parseColor(String? colorString) {
+    if (colorString == null) return null;
+    final hex = colorString.replaceAll('#', '');
+    final value = int.tryParse(hex.length == 6 ? 'FF$hex' : hex, radix: 16);
+    if (value == null || (hex.length != 6 && hex.length != 8)) return null;
+    return Color(value);
+  }
+
+  /// Removes every queued and displayed notification of one reminder.
   Future<void> cancelReminder(int reminderId) async {
-    await _notifications.cancel(reminderId);
+    try {
+      for (var slot = 0; slot < _idsPerReminder; slot++) {
+        await _plugin.cancel(_notificationId(reminderId, slot));
+      }
+    } catch (e) {
+      debugPrint('[NOTIFICATION] Could not cancel reminder $reminderId: $e');
+    }
   }
 
-  Future<void> cancelAllReminders() async {
-    await _notifications.cancelAll();
+  Future<void> cancelAll() async {
+    try {
+      await _plugin.cancelAll();
+    } catch (e) {
+      debugPrint('[NOTIFICATION] Could not cancel notifications: $e');
+    }
   }
-
 }

@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:workmanager/workmanager.dart';
-import '../models/reminder.dart';
+
 import '../models/medication_log.dart';
+import '../models/reminder.dart';
 import 'database_service.dart';
 import 'notification_service.dart';
 
@@ -12,97 +14,77 @@ class ReminderService {
   ReminderService._init();
 
   Future<void> initializeBackgroundTasks() async {
-    await Workmanager().initialize(
-      callbackDispatcher,
-    );
+    try {
+      await Workmanager().initialize(callbackDispatcher);
+      await Workmanager().registerPeriodicTask(
+        'reminder-check',
+        'checkReminders',
+        frequency: const Duration(minutes: 15),
+      );
+    } catch (e) {
+      // Not available on every platform (iOS needs extra set-up). Alerts are
+      // queued ahead of time, so the app still works without it.
+      debugPrint('[REMINDER SERVICE] Background task not registered: $e');
+    }
+  }
 
-    await Workmanager().registerPeriodicTask(
-      "reminder-check",
-      "checkReminders",
-      frequency: const Duration(minutes: 15),
+  /// Queues the alerts of one reminder with the OS.
+  Future<void> _sync(Reminder reminder, {bool cancelExisting = true}) async {
+    final type = await _db.getReminderType(reminder.reminderTypeId);
+    final settings = await _db.getSettings();
+    await _notifications.syncReminder(
+      reminder,
+      type,
+      settings: settings,
+      cancelExisting: cancelExisting,
     );
   }
 
-  Future<void> checkAndScheduleReminders() async {
-    print('[REMINDER SERVICE] Checking and scheduling reminders...');
+  /// Re-queues one reminder's alerts, clearing any that already fired.
+  Future<void> syncReminder(Reminder reminder) => _sync(reminder);
+
+  /// Queues alerts for every active reminder.
+  ///
+  /// [cancelExisting] false only adds, so alerts that are on screen and
+  /// unanswered are left alone. The background task uses that.
+  Future<void> rescheduleAll({bool cancelExisting = true}) async {
     final reminders = await _db.getActiveReminders();
+    for (final reminder in reminders) {
+      await _sync(reminder, cancelExisting: cancelExisting);
+    }
+  }
+
+  /// Applies a notification action. Safe to call from a background isolate.
+  Future<void> applyEvent(NotificationEvent event) async {
+    switch (event.action) {
+      case ReminderAction.taken:
+        await markReminderTaken(event.reminderId);
+      case ReminderAction.skip:
+        await skipReminder(event.reminderId);
+      case ReminderAction.snooze:
+        await snoozeReminder(event.reminderId, event.snoozeMinutes);
+      case ReminderAction.open:
+        break;
+    }
+  }
+
+  /// Logs the reminder as taken and restarts (or pauses) its timer.
+  /// Returns the log entry if one was written.
+  Future<MedicationLog?> markReminderTaken(
+    int reminderId, {
+    String? notes,
+    String? dosageAmount,
+  }) async {
+    final reminder = await _db.getReminder(reminderId);
+    if (reminder == null) return null;
     final now = DateTime.now();
 
-    print('[REMINDER SERVICE] Found ${reminders.length} active reminders');
-
-    for (final reminder in reminders) {
-      print('[REMINDER SERVICE] Checking reminder ${reminder.id} (${reminder.title})');
-      print('[REMINDER SERVICE]   - Should trigger: ${reminder.shouldTrigger(now)}');
-      print('[REMINDER SERVICE]   - Awaiting acknowledgment: ${reminder.awaitingAcknowledgment}');
-
-      // Skip reminders that are awaiting user acknowledgment
-      if (reminder.awaitingAcknowledgment) {
-        print('[REMINDER SERVICE]   - Skipping, awaiting acknowledgment');
-        continue;
-      }
-
-      if (reminder.shouldTrigger(now)) {
-        final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-        if (reminderType != null) {
-          print('[REMINDER SERVICE]   - Scheduling notification for ${reminder.title}');
-          await _notifications.scheduleReminder(reminder, reminderType);
-        } else {
-          print('[REMINDER SERVICE]   - No reminder type found for ${reminder.reminderTypeId}');
-        }
-      }
-    }
-
-    print('[REMINDER SERVICE] ✓ Finished checking reminders');
-  }
-
-  /// Mark a reminder as awaiting acknowledgment (called when alarm fires)
-  Future<void> markAwaitingAcknowledgment(int reminderId) async {
-    final reminder = await _db.getReminder(reminderId);
-    if (reminder == null) return;
-
-    print('[REMINDER SERVICE] Marking reminder ${reminder.title} as awaiting acknowledgment');
-    final updatedReminder = reminder.copyWith(awaitingAcknowledgment: true);
-    await _db.updateReminder(updatedReminder);
-  }
-
-  /// Clear awaiting acknowledgment flag (called when alarm screen is dismissed without action)
-  Future<void> clearAwaitingAcknowledgment(int reminderId) async {
-    final reminder = await _db.getReminder(reminderId);
-    if (reminder == null) return;
-
-    print('[REMINDER SERVICE] Clearing awaiting acknowledgment for ${reminder.title}');
-    final updatedReminder = reminder.copyWith(awaitingAcknowledgment: false);
-    await _db.updateReminder(updatedReminder);
-  }
-
-  /// Clear all awaiting acknowledgment flags (called on manual refresh)
-  Future<void> clearAllAwaitingAcknowledgments() async {
-    final reminders = await _db.getAllReminders();
-    int clearedCount = 0;
-    for (final reminder in reminders) {
-      if (reminder.awaitingAcknowledgment) {
-        final updatedReminder = reminder.copyWith(awaitingAcknowledgment: false);
-        await _db.updateReminder(updatedReminder);
-        clearedCount++;
-        print('[REMINDER SERVICE] Cleared awaiting acknowledgment for ${reminder.title}');
-      }
-    }
-    if (clearedCount > 0) {
-      print('[REMINDER SERVICE] ✓ Cleared $clearedCount awaiting acknowledgments');
-    }
-  }
-
-  Future<void> markReminderTaken(int reminderId, {String? notes, String? dosageAmount}) async {
-    final reminder = await _db.getReminder(reminderId);
-    if (reminder == null) return;
-
-    print('[REMINDER SERVICE] Marking reminder ${reminder.title} as taken');
-
+    MedicationLog? log;
     if (reminder.trackHistory) {
-      await _db.createLog(
+      log = await _db.createLog(
         MedicationLog(
           reminderId: reminderId,
-          timestamp: DateTime.now(),
+          timestamp: now,
           action: LogAction.taken,
           notes: notes,
           dosageAmount: dosageAmount,
@@ -110,72 +92,42 @@ class ReminderService {
       );
     }
 
-    if (reminder.waterBehavior == WaterReminderBehavior.pauseUntilResumed) {
-      // Pause until manually resumed - don't schedule next alarm
-      final updatedReminder = reminder.copyWith(
-        isActive: false,
-        awaitingAcknowledgment: false,
-      );
-      await _db.updateReminder(updatedReminder);
-      await _notifications.cancelReminder(reminderId);
-      print('[REMINDER SERVICE] ✓ Reminder paused until resumed');
-    } else {
-      // Clear awaiting flag and schedule next alarm
-      final updatedReminder = reminder.copyWith(
-        lastTriggered: DateTime.now(),
-        awaitingAcknowledgment: false,
-      );
-      await _db.updateReminder(updatedReminder);
-
-      final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-      if (reminderType != null) {
-        await _notifications.scheduleReminder(updatedReminder, reminderType);
-        print('[REMINDER SERVICE] ✓ Next alarm scheduled');
-      }
-    }
+    final pause =
+        reminder.behavior == WaterReminderBehavior.pauseUntilResumed;
+    final updated = reminder.copyWith(
+      isActive: pause ? false : null,
+      lastTriggered: now,
+      clearSnooze: true,
+    );
+    await _db.updateReminder(updated);
+    await _sync(updated);
+    return log;
   }
 
   Future<void> skipReminder(int reminderId) async {
     final reminder = await _db.getReminder(reminderId);
     if (reminder == null) return;
-
-    print('[REMINDER SERVICE] Skipping reminder ${reminder.title}');
+    final now = DateTime.now();
 
     if (reminder.trackHistory) {
       await _db.createLog(
         MedicationLog(
           reminderId: reminderId,
-          timestamp: DateTime.now(),
+          timestamp: now,
           action: LogAction.skipped,
         ),
       );
     }
 
-    // Clear awaiting flag and schedule next alarm
-    final updatedReminder = reminder.copyWith(
-      lastTriggered: DateTime.now(),
-      awaitingAcknowledgment: false,
-    );
-    await _db.updateReminder(updatedReminder);
-
-    await _notifications.cancelReminder(reminderId);
-    final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-    if (reminderType != null) {
-      await _notifications.scheduleReminder(updatedReminder, reminderType);
-      print('[REMINDER SERVICE] ✓ Next alarm scheduled after skip');
-    }
+    final updated = reminder.copyWith(lastTriggered: now, clearSnooze: true);
+    await _db.updateReminder(updated);
+    await _sync(updated);
   }
 
   Future<void> snoozeReminder(int reminderId, int minutes) async {
     final reminder = await _db.getReminder(reminderId);
-    if (reminder == null) return;
-
+    if (reminder == null || minutes <= 0) return;
     final now = DateTime.now();
-    final snoozeUntil = now.add(Duration(minutes: minutes));
-
-    print('[REMINDER SERVICE] Snoozing reminder ${reminder.title} for $minutes minutes');
-    print('[REMINDER SERVICE] Current time: $now');
-    print('[REMINDER SERVICE] Will trigger at: $snoozeUntil');
 
     if (reminder.trackHistory) {
       await _db.createLog(
@@ -188,110 +140,70 @@ class ReminderService {
       );
     }
 
-    await _notifications.cancelReminder(reminderId);
-
-    // Set lastTriggered so that the next trigger is exactly snoozeUntil
-    // Formula: lastTriggered + intervalSeconds = snoozeUntil
-    // Therefore: lastTriggered = snoozeUntil - intervalSeconds
-    // Clear awaitingAcknowledgment since user acknowledged by snoozing
-    final snoozedReminder = reminder.copyWith(
-      lastTriggered: snoozeUntil.subtract(Duration(seconds: reminder.intervalSeconds)),
-      awaitingAcknowledgment: false,
-    );
-
-    print('[REMINDER SERVICE] Setting lastTriggered to: ${snoozedReminder.lastTriggered}');
-
-    await _db.updateReminder(snoozedReminder);
-
-    final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-    if (reminderType != null) {
-      await _notifications.scheduleReminder(snoozedReminder, reminderType);
-    }
-
-    print('[REMINDER SERVICE] ✓ Reminder snoozed successfully');
+    final updated =
+        reminder.copyWith(snoozedUntil: now.add(Duration(minutes: minutes)));
+    await _db.updateReminder(updated);
+    await _sync(updated);
   }
 
-  Future<void> resumeWaterReminder(int reminderId) async {
+  /// Restarts the timer from now without logging anything.
+  Future<void> restartTimer(int reminderId) async {
     final reminder = await _db.getReminder(reminderId);
     if (reminder == null) return;
+    final updated =
+        reminder.copyWith(lastTriggered: DateTime.now(), clearSnooze: true);
+    await _db.updateReminder(updated);
+    await _sync(updated);
+  }
 
-    final updatedReminder = reminder.copyWith(
-      isActive: true,
-      lastTriggered: DateTime.now(),
+  Future<void> setActive(int reminderId, bool active) async {
+    final reminder = await _db.getReminder(reminderId);
+    if (reminder == null) return;
+    final updated = reminder.copyWith(
+      isActive: active,
+      // Resuming starts a fresh interval rather than alerting straight away.
+      lastTriggered: active ? DateTime.now() : null,
+      clearSnooze: true,
     );
+    await _db.updateReminder(updated);
+    await _sync(updated);
+  }
 
-    await _db.updateReminder(updatedReminder);
-
-    final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-    if (reminderType != null) {
-      await _notifications.scheduleReminder(updatedReminder, reminderType);
-    }
+  /// Puts a reminder back as it was and removes [log]. Used by Undo.
+  Future<void> restore(Reminder previous, MedicationLog? log) async {
+    final logId = log?.id;
+    if (logId != null) await _db.deleteLog(logId);
+    await _db.updateReminder(previous);
+    await _sync(previous);
   }
 
   Future<void> createReminder(Reminder reminder) async {
-    print('[REMINDER SERVICE] Creating new reminder: ${reminder.title}');
-    final newReminder = await _db.createReminder(reminder);
-    final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-    if (reminderType != null && newReminder.isActive) {
-      await _notifications.scheduleReminder(newReminder, reminderType);
-    }
-    print('[REMINDER SERVICE] ✓ Reminder created and scheduled');
+    final created = await _db.createReminder(reminder);
+    await _sync(created);
   }
 
   Future<void> updateReminder(Reminder reminder) async {
-    print('[REMINDER SERVICE] Updating reminder: ${reminder.title}');
     await _db.updateReminder(reminder);
-    final reminderType = await _db.getReminderType(reminder.reminderTypeId);
-    if (reminderType != null) {
-      if (reminder.isActive) {
-        await _notifications.scheduleReminder(reminder, reminderType);
-      } else {
-        await _notifications.cancelReminder(reminder.id!);
-      }
-    }
-    print('[REMINDER SERVICE] ✓ Reminder updated and rescheduled');
+    await _sync(reminder);
   }
 
   Future<void> deleteReminder(int reminderId) async {
     await _notifications.cancelReminder(reminderId);
     await _db.deleteReminder(reminderId);
   }
-
-  Future<List<Reminder>> getAllReminders() async {
-    return await _db.getAllReminders();
-  }
-
-  Future<List<MedicationLog>> getTodayLogs() async {
-    return await _db.getTodayLogs();
-  }
-
-  Future<List<MedicationLog>> getAllLogs() async {
-    return await _db.getAllLogs();
-  }
-
-  Future<List<MedicationLog>> getLogsByReminder(int reminderId) async {
-    return await _db.getLogsByReminder(reminderId);
-  }
 }
 
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
-    print('[WORKMANAGER] Background task triggered: $task');
     try {
-      switch (task) {
-        case 'checkReminders':
-          print('[WORKMANAGER] Running checkReminders task');
-          await ReminderService.instance.checkAndScheduleReminders();
-          print('[WORKMANAGER] ✓ checkReminders task completed');
-          break;
-        default:
-          print('[WORKMANAGER] Unknown task: $task');
+      if (task == 'checkReminders') {
+        await ReminderService.instance.rescheduleAll(cancelExisting: false);
       }
-      return Future.value(true);
+      return true;
     } catch (e) {
-      print('[WORKMANAGER] ERROR in task $task: $e');
-      return Future.value(false);
+      debugPrint('[WORKMANAGER] Task $task failed: $e');
+      return false;
     }
   });
 }

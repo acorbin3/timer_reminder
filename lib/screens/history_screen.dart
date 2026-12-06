@@ -1,143 +1,162 @@
 import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
-import '../providers/reminder_provider.dart';
+import 'package:provider/provider.dart';
+
 import '../models/medication_log.dart';
+import '../providers/reminder_provider.dart';
+import '../utils/formatters.dart';
+import '../widgets/log_action.dart';
 
 class HistoryScreen extends StatelessWidget {
   const HistoryScreen({super.key});
 
+  Future<void> _confirmDelete(
+    BuildContext context,
+    ReminderProvider provider,
+    MedicationLog log,
+    String title,
+  ) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete this entry?'),
+        content: Text(
+          '$title · ${logActionLabel(log.action)} at '
+          '${formatTime(log.timestamp)}.\n\n'
+          'The reminder\'s timer is not changed.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirm == true && log.id != null) await provider.deleteLog(log.id!);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final provider = context.watch<ReminderProvider>();
+    final scheme = Theme.of(context).colorScheme;
+    final groups = _groupByDate(provider.allLogs);
+    final dates = groups.keys.toList();
+
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('History'),
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-      ),
-      body: Consumer<ReminderProvider>(
-        builder: (context, provider, child) {
-          final logs = provider.allLogs;
-
-          if (logs.isEmpty) {
-            return const Center(
-              child: Text('No history available'),
-            );
-          }
-
-          final groupedLogs = _groupLogsByDate(logs);
-
-          return ListView.builder(
-            padding: const EdgeInsets.all(16),
-            itemCount: groupedLogs.length,
-            itemBuilder: (context, index) {
-              final date = groupedLogs.keys.elementAt(index);
-              final logsForDate = groupedLogs[date]!;
-
-              return Card(
-                margin: const EdgeInsets.only(bottom: 16),
+      appBar: AppBar(title: const Text('History')),
+      body: dates.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Text(
-                        _formatDate(date),
-                        style: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
+                    Icon(Icons.history, size: 64, color: scheme.outline),
+                    const SizedBox(height: 16),
+                    Text(
+                      'No history yet',
+                      style: Theme.of(context).textTheme.titleLarge,
                     ),
-                    ...logsForDate.map((log) {
-                      final reminder = provider.reminders
-                          .where((r) => r.id == log.reminderId)
-                          .firstOrNull;
-
-                      if (reminder == null) {
-                        return const SizedBox.shrink();
-                      }
-
-                      IconData icon;
-                      Color color;
-                      String actionText;
-
-                      switch (log.action) {
-                        case LogAction.taken:
-                          icon = Icons.check_circle;
-                          color = Colors.green;
-                          actionText = 'Taken';
-                          break;
-                        case LogAction.skipped:
-                          icon = Icons.cancel;
-                          color = Colors.orange;
-                          actionText = 'Skipped';
-                          break;
-                        case LogAction.snoozed:
-                          icon = Icons.snooze;
-                          color = Colors.blue;
-                          actionText = 'Snoozed';
-                          break;
-                      }
-
-                      return ListTile(
-                        leading: Icon(icon, color: color),
-                        title: Text(reminder.title),
-                        subtitle: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('$actionText at ${DateFormat.jm().format(log.timestamp)}'),
-                            if (log.dosageAmount != null)
-                              Text('Amount: ${log.dosageAmount}'),
-                            if (log.notes != null)
-                              Text(
-                                log.notes!,
-                                style: const TextStyle(fontStyle: FontStyle.italic),
-                              ),
-                          ],
-                        ),
-                      );
-                    }),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Doses you mark as taken, skip or snooze show up here.',
+                      style: TextStyle(color: scheme.onSurfaceVariant),
+                      textAlign: TextAlign.center,
+                    ),
                   ],
                 ),
-              );
-            },
-          );
-        },
-      ),
+              ),
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(16),
+              itemCount: dates.length,
+              itemBuilder: (context, index) {
+                final date = dates[index];
+                final logs = groups[date]!;
+                final taken =
+                    logs.where((l) => l.action == LogAction.taken).length;
+
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _formatDate(date),
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                            ),
+                            Text(
+                              '$taken taken',
+                              style:
+                                  TextStyle(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                      for (final log in logs)
+                        Builder(builder: (context) {
+                          final title = provider
+                                  .reminderById(log.reminderId)
+                                  ?.title ??
+                              'Deleted reminder';
+                          return ListTile(
+                            leading: LogActionIcon(log.action),
+                            title: Text(title),
+                            subtitle: Text([
+                              logActionLabel(log.action),
+                              if (log.action != LogAction.snoozed &&
+                                  (log.notes ?? '').isNotEmpty)
+                                log.notes!,
+                              if (log.action == LogAction.snoozed &&
+                                  (log.notes ?? '').isNotEmpty)
+                                log.notes!.replaceFirst('Snoozed for ', ''),
+                              if ((log.dosageAmount ?? '').isNotEmpty)
+                                log.dosageAmount!,
+                            ].join(' · ')),
+                            trailing: Text(formatTime(log.timestamp)),
+                            onLongPress: () =>
+                                _confirmDelete(context, provider, log, title),
+                          );
+                        }),
+                      const SizedBox(height: 8),
+                    ],
+                  ),
+                );
+              },
+            ),
     );
   }
 
-  Map<DateTime, List<MedicationLog>> _groupLogsByDate(List<MedicationLog> logs) {
+  Map<DateTime, List<MedicationLog>> _groupByDate(List<MedicationLog> logs) {
     final grouped = <DateTime, List<MedicationLog>>{};
-
     for (final log in logs) {
       final date = DateTime(
         log.timestamp.year,
         log.timestamp.month,
         log.timestamp.day,
       );
-
-      if (!grouped.containsKey(date)) {
-        grouped[date] = [];
-      }
-
-      grouped[date]!.add(log);
+      grouped.putIfAbsent(date, () => []).add(log);
     }
-
     return grouped;
   }
 
   String _formatDate(DateTime date) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final yesterday = today.subtract(const Duration(days: 1));
-
-    if (date == today) {
-      return 'Today';
-    } else if (date == yesterday) {
-      return 'Yesterday';
-    } else {
-      return DateFormat.yMMMMd().format(date);
-    }
+    final yesterday = DateTime(now.year, now.month, now.day - 1);
+    if (date == today) return 'Today';
+    if (date == yesterday) return 'Yesterday';
+    return DateFormat.yMMMMEEEEd().format(date);
   }
 }

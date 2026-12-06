@@ -1,13 +1,20 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:intl/intl.dart';
-import '../providers/reminder_provider.dart';
+
 import '../models/medication_log.dart';
 import '../models/reminder.dart';
-import 'reminder_form_screen.dart';
+import '../models/reminder_type.dart';
+import '../providers/reminder_provider.dart';
+import '../utils/formatters.dart';
+import '../widgets/log_action.dart';
+import '../widgets/medication_option_chips.dart';
 import 'history_screen.dart';
+import 'reminder_form_screen.dart';
 import 'settings_screen.dart';
+
+enum _CardAction { snooze, skip, restart, pause, edit }
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -17,471 +24,581 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  Timer? _countdownTimer;
+  Timer? _ticker;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final provider = context.read<ReminderProvider>();
-      await provider.loadData();
-      // Reschedule all notifications to ensure they're active after reload
-      await provider.rescheduleAllReminders();
+    // Keeps the countdowns moving.
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
     });
-    _startCountdownTimer();
   }
 
   @override
   void dispose() {
-    _countdownTimer?.cancel();
+    _ticker?.cancel();
     super.dispose();
   }
 
-  void _startCountdownTimer() {
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (mounted) {
-        setState(() {});
-      }
-    });
+  void _openForm([Reminder? reminder]) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => ReminderFormScreen(reminder: reminder),
+      ),
+    );
   }
 
-  String _formatCountdown(Duration duration) {
-    final days = duration.inDays;
-    final hours = duration.inHours % 24;
-    final minutes = duration.inMinutes % 60;
-    final seconds = duration.inSeconds % 60;
+  Future<void> _markTaken(Reminder reminder) async {
+    final provider = context.read<ReminderProvider>();
+    final messenger = ScaffoldMessenger.of(context);
+    final isMedication =
+        provider.categoryOf(reminder) == ReminderCategory.medication;
 
-    if (days > 0) {
-      return '${days}d ${hours}h ${minutes}m ${seconds}s';
-    } else if (hours > 0) {
-      return '${hours}h ${minutes}m ${seconds}s';
-    } else if (minutes > 0) {
-      return '${minutes}m ${seconds}s';
-    } else {
-      return '${seconds}s';
+    String? notes;
+    final options = reminder.medicationOptionList;
+    if (options.isNotEmpty) {
+      notes = await pickMedicationOptions(
+        context,
+        title: reminder.title,
+        options: options,
+        lastTaken: provider.lastTakenLog(reminder.id!)?.notes,
+      );
+      if (notes == null) return; // Sheet dismissed.
+    }
+
+    final log = await provider.markTaken(
+      reminder.id!,
+      notes: (notes == null || notes.isEmpty) ? null : notes,
+    );
+    final next = provider.reminderById(reminder.id!);
+    final nextDue = next == null ? null : provider.dueTimeFor(next);
+
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            '${reminder.title} ${isMedication ? 'marked as taken' : 'done'}'
+            '${nextDue == null ? '' : ' · next at ${formatDayAndTime(nextDue, DateTime.now())}'}',
+          ),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () => provider.restore(reminder, log),
+          ),
+        ),
+      );
+  }
+
+  Future<void> _snooze(Reminder reminder) async {
+    final provider = context.read<ReminderProvider>();
+    final minutes = await showModalBottomSheet<int>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final minutes in const [5, 10, 15, 30])
+              ListTile(
+                leading: const Icon(Icons.snooze),
+                title: Text('Snooze $minutes minutes'),
+                onTap: () => Navigator.pop(context, minutes),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (minutes != null) await provider.snoozeReminder(reminder.id!, minutes);
+  }
+
+  Future<void> _onCardAction(Reminder reminder, _CardAction action) async {
+    final provider = context.read<ReminderProvider>();
+    final messenger = ScaffoldMessenger.of(context);
+    switch (action) {
+      case _CardAction.snooze:
+        await _snooze(reminder);
+      case _CardAction.skip:
+        await provider.skipReminder(reminder.id!);
+      case _CardAction.restart:
+        await provider.restartTimer(reminder.id!);
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('${reminder.title} timer restarted'),
+              action: SnackBarAction(
+                label: 'Undo',
+                onPressed: () => provider.restore(reminder, null),
+              ),
+            ),
+          );
+      case _CardAction.pause:
+        await provider.setActive(reminder.id!, false);
+      case _CardAction.edit:
+        _openForm(reminder);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final provider = context.watch<ReminderProvider>();
+    final now = DateTime.now();
+
+    Widget body;
+    if (!provider.hasLoaded) {
+      body = const Center(child: CircularProgressIndicator());
+    } else if (provider.reminders.isEmpty) {
+      body = _EmptyState(
+        error: provider.loadError,
+        onCreate: _openForm,
+      );
+    } else {
+      final active = provider.activeReminders;
+      // Due first (longest waiting on top), then by what comes next.
+      final far = DateTime(9999);
+      active.sort((a, b) => (provider.dueTimeFor(a, now) ?? far)
+          .compareTo(provider.dueTimeFor(b, now) ?? far));
+      final paused = provider.inactiveReminders;
+
+      body = RefreshIndicator(
+        onRefresh: () async {
+          await provider.loadData();
+          await provider.rescheduleAllReminders(cancelExisting: false);
+          await provider.refreshNotificationStatus();
+        },
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+          children: [
+            if (!provider.notificationsEnabled)
+              _NotificationsOffBanner(
+                onEnable: provider.requestNotificationPermission,
+              ),
+            if (active.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: Text('All reminders are paused')),
+              ),
+            for (final reminder in active)
+              _ReminderCard(
+                reminder: reminder,
+                now: now,
+                onTaken: () => _markTaken(reminder),
+                onAction: (action) => _onCardAction(reminder, action),
+                onTap: () => _openForm(reminder),
+              ),
+            if (paused.isNotEmpty) ...[
+              const _SectionHeader('Paused'),
+              for (final reminder in paused)
+                Card(
+                  elevation: 0,
+                  color:
+                      Theme.of(context).colorScheme.surfaceContainerHighest,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    leading: const Icon(Icons.pause_circle_outline),
+                    title: Text(reminder.title),
+                    subtitle: Text(
+                        'Every ${formatInterval(reminder.intervalSeconds)}'),
+                    trailing: FilledButton.tonal(
+                      onPressed: () => provider.setActive(reminder.id!, true),
+                      child: const Text('Resume'),
+                    ),
+                    onTap: () => _openForm(reminder),
+                  ),
+                ),
+            ],
+            const _SectionHeader('Today'),
+            _TodayActivity(logs: provider.todayLogs),
+          ],
+        ),
+      );
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Timer Reminder'),
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
           IconButton(
             icon: const Icon(Icons.history),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (context) => const HistoryScreen()),
-              );
-            },
+            tooltip: 'History',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (context) => const HistoryScreen()),
+            ),
           ),
           IconButton(
             icon: const Icon(Icons.settings),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (context) => const SettingsScreen()),
-              );
-            },
+            tooltip: 'Settings',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (context) => const SettingsScreen()),
+            ),
           ),
         ],
       ),
-      body: Consumer<ReminderProvider>(
-        builder: (context, provider, child) {
-          if (provider.isLoading) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          return RefreshIndicator(
-            onRefresh: () async {
-              await provider.clearAllAwaitingAcknowledgments();
-              await provider.loadData();
-              await provider.rescheduleAllReminders();
-            },
-            child: ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                _buildMissedDosesSection(provider),
-                const SizedBox(height: 16),
-                _buildTodayLogsSection(provider),
-                const SizedBox(height: 16),
-                _buildActiveRemindersSection(provider),
-                const SizedBox(height: 16),
-                _buildInactiveRemindersSection(provider),
-              ],
-            ),
-          );
-        },
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(builder: (context) => const ReminderFormScreen()),
-          );
-        },
-        child: const Icon(Icons.add),
+      body: body,
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _openForm,
+        icon: const Icon(Icons.add),
+        label: const Text('New reminder'),
       ),
     );
   }
+}
 
-  Widget _buildMissedDosesSection(ReminderProvider provider) {
-    final missed = provider.missedDoses;
+class _SectionHeader extends StatelessWidget {
+  final String title;
+  const _SectionHeader(this.title);
 
-    if (missed.isEmpty) {
-      return const SizedBox.shrink();
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 20, 4, 8),
+      child: Text(
+        title,
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+      ),
+    );
+  }
+}
+
+class _EmptyState extends StatelessWidget {
+  final String? error;
+  final VoidCallback onCreate;
+  const _EmptyState({required this.onCreate, this.error});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.alarm_add, size: 72, color: scheme.primary),
+            const SizedBox(height: 16),
+            Text(
+              error ?? 'No reminders yet',
+              style: textTheme.titleLarge,
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Add a reminder for a medication or for drinking water, and '
+              'it will alert you every few hours until you turn it off.',
+              style: textTheme.bodyMedium
+                  ?.copyWith(color: scheme.onSurfaceVariant),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              onPressed: onCreate,
+              icon: const Icon(Icons.add),
+              label: const Text('Add your first reminder'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NotificationsOffBanner extends StatelessWidget {
+  final VoidCallback onEnable;
+  const _NotificationsOffBanner({required this.onEnable});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      elevation: 0,
+      color: scheme.errorContainer,
+      margin: const EdgeInsets.only(bottom: 12),
+      child: ListTile(
+        leading:
+            Icon(Icons.notifications_off, color: scheme.onErrorContainer),
+        title: Text(
+          'Notifications are off',
+          style: TextStyle(
+            color: scheme.onErrorContainer,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        subtitle: Text(
+          'Reminders can only alert you while this app is open.',
+          style: TextStyle(color: scheme.onErrorContainer),
+        ),
+        trailing: TextButton(onPressed: onEnable, child: const Text('Turn on')),
+      ),
+    );
+  }
+}
+
+class _ReminderCard extends StatelessWidget {
+  final Reminder reminder;
+  final DateTime now;
+  final VoidCallback onTaken;
+  final ValueChanged<_CardAction> onAction;
+  final VoidCallback onTap;
+
+  const _ReminderCard({
+    required this.reminder,
+    required this.now,
+    required this.onTaken,
+    required this.onAction,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.watch<ReminderProvider>();
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    final category = provider.categoryOf(reminder);
+    final isMedication = category == ReminderCategory.medication;
+    final due = provider.dueTimeFor(reminder, now);
+    final isDue = due != null && !due.isAfter(now);
+    final isSnoozed = !isDue && reminder.snoozedUntil != null;
+    final inQuietHours =
+        isDue && (provider.quietWindowFor(reminder)?.contains(now) ?? false);
+    final lastTaken = provider.lastTakenLog(reminder.id!);
+
+    // Status line: what happens next, in one glance.
+    final IconData statusIcon;
+    final String statusLabel;
+    final String statusValue;
+    Color statusBackground = scheme.secondaryContainer;
+    Color statusForeground = scheme.onSecondaryContainer;
+    if (due == null) {
+      statusIcon = Icons.event_busy;
+      statusLabel = 'Ended';
+      statusValue = 'End date has passed';
+      statusBackground = scheme.surfaceContainerHighest;
+      statusForeground = scheme.onSurfaceVariant;
+    } else if (isDue) {
+      statusIcon = inQuietHours ? Icons.bedtime : Icons.notifications_active;
+      statusLabel = inQuietHours ? 'Due · quiet hours' : 'Due now';
+      final waiting = now.difference(due);
+      statusValue =
+          waiting.inSeconds < 60 ? 'Just now' : formatElapsed(waiting);
+      statusBackground = scheme.errorContainer;
+      statusForeground = scheme.onErrorContainer;
+    } else {
+      statusIcon = isSnoozed ? Icons.snooze : Icons.timer_outlined;
+      statusLabel = isSnoozed
+          ? 'Snoozed until ${formatDayAndTime(due, now)}'
+          : 'Next at ${formatDayAndTime(due, now)}';
+      statusValue = formatCountdown(due.difference(now));
+      if (isSnoozed) {
+        statusBackground = scheme.tertiaryContainer;
+        statusForeground = scheme.onTertiaryContainer;
+      }
     }
 
-    return Card(
-      color: Colors.red.shade50,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.warning, color: Colors.red.shade700),
-                const SizedBox(width: 8),
-                Text(
-                  'Missed Doses',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.red.shade700,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            ...missed.map((log) {
-              final reminder = provider.reminders
-                  .where((r) => r.id == log.reminderId)
-                  .firstOrNull;
-              if (reminder == null) return const SizedBox.shrink();
-
-              return ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(reminder.title),
-                subtitle: Text('Expected: ${DateFormat.jm().format(log.timestamp)}'),
-              );
-            }),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTodayLogsSection(ReminderProvider provider) {
-    final logs = provider.todayLogs;
-
-    return Card(
-      child: ExpansionTile(
-        initiallyExpanded: true,
-        title: Text(
-          'Today\'s Activity',
-          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-        ),
-        subtitle: logs.isEmpty
-          ? const Text('No activity yet today', style: TextStyle(fontSize: 12))
-          : Text('${logs.length} ${logs.length == 1 ? 'entry' : 'entries'}', style: const TextStyle(fontSize: 12)),
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Column(
-              children: [
-                if (logs.isEmpty)
-                  const SizedBox.shrink()
-                else
-                  ...logs.map((log) {
-                    final reminder = provider.reminders
-                        .where((r) => r.id == log.reminderId)
-                        .firstOrNull;
-                    if (reminder == null) return const SizedBox.shrink();
-
-                    IconData icon;
-                    Color color;
-                    switch (log.action) {
-                      case LogAction.taken:
-                        icon = Icons.check_circle;
-                        color = Colors.green;
-                        break;
-                      case LogAction.skipped:
-                        icon = Icons.cancel;
-                        color = Colors.orange;
-                        break;
-                      case LogAction.snoozed:
-                        icon = Icons.snooze;
-                        color = Colors.blue;
-                        break;
-                    }
-
-                    return ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(icon, color: color),
-                      title: Text(reminder.title),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(DateFormat.jm().format(log.timestamp)),
-                          if (log.notes != null) Text(log.notes!, style: const TextStyle(fontSize: 12)),
-                          if (log.dosageAmount != null)
-                            Text('Amount: ${log.dosageAmount}', style: const TextStyle(fontSize: 12)),
-                        ],
-                      ),
-                    );
-                  }),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildActiveRemindersSection(ReminderProvider provider) {
-    final activeReminders = provider.activeReminders;
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Active Reminders',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            if (activeReminders.isEmpty)
-              const Text('No active reminders')
-            else
-              ...activeReminders.map((reminder) {
-                return _buildReminderCard(reminder, provider);
-              }),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildReminderCard(Reminder reminder, ReminderProvider provider) {
-    final nextTime = _calculateNextReminderTime(reminder);
-    final now = DateTime.now();
-    final timeUntilNext = nextTime?.difference(now);
-
-    // Check if this reminder was recently snoozed
-    final logs = provider.getLogsForReminder(reminder.id!);
-    final lastLog = logs.isNotEmpty ? logs.first : null;
-    final isSnoozed = lastLog?.action == LogAction.snoozed &&
-        now.difference(lastLog!.timestamp).inMinutes < 30; // Consider snoozed if within last 30 min
+    final details = [
+      'Every ${formatInterval(reminder.intervalSeconds)}',
+      if (lastTaken != null)
+        'last ${formatDayAndTime(lastTaken.timestamp, now)}'
+            '${(lastTaken.notes ?? '').isEmpty ? '' : ' (${lastTaken.notes})'}',
+    ].join(' · ');
 
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
-      elevation: 2,
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => ReminderFormScreen(reminder: reminder),
-            ),
-          );
-        },
-        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Icon(
+                      switch (category) {
+                        ReminderCategory.medication => Icons.medication,
+                        ReminderCategory.water => Icons.water_drop,
+                        ReminderCategory.custom => Icons.alarm,
+                      },
+                      color: scheme.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Text(reminder.title, style: textTheme.titleMedium),
+                        const SizedBox(height: 2),
                         Text(
-                          reminder.title,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Every ${_formatInterval(reminder.intervalSeconds)}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.grey.shade600,
-                          ),
+                          details,
+                          style: textTheme.bodySmall
+                              ?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                       ],
                     ),
                   ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.pause, size: 20),
-                        tooltip: 'Pause',
-                        onPressed: () async {
-                          final updatedReminder = reminder.copyWith(isActive: false);
-                          await provider.updateReminder(updatedReminder);
-                        },
+                  PopupMenuButton<_CardAction>(
+                    tooltip: 'More',
+                    onSelected: onAction,
+                    itemBuilder: (context) => [
+                      if (isDue) ...const [
+                        PopupMenuItem(
+                          value: _CardAction.snooze,
+                          child: ListTile(
+                            leading: Icon(Icons.snooze),
+                            title: Text('Snooze'),
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: _CardAction.skip,
+                          child: ListTile(
+                            leading: Icon(Icons.skip_next),
+                            title: Text('Skip this one'),
+                          ),
+                        ),
+                      ],
+                      const PopupMenuItem(
+                        value: _CardAction.restart,
+                        child: ListTile(
+                          leading: Icon(Icons.restart_alt),
+                          title: Text('Restart timer'),
+                        ),
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.refresh, size: 20),
-                        tooltip: 'Reset Timer',
-                        onPressed: () async {
-                          final updatedReminder = reminder.copyWith(
-                            lastTriggered: DateTime.now(),
-                          );
-                          await provider.updateReminder(updatedReminder);
-                        },
+                      const PopupMenuItem(
+                        value: _CardAction.pause,
+                        child: ListTile(
+                          leading: Icon(Icons.pause),
+                          title: Text('Pause'),
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: _CardAction.edit,
+                        child: ListTile(
+                          leading: Icon(Icons.edit),
+                          title: Text('Edit'),
+                        ),
                       ),
                     ],
                   ),
                 ],
               ),
-              if (timeUntilNext != null && !timeUntilNext.isNegative) ...[
-                const SizedBox(height: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: isSnoozed
-                      ? Colors.orange.shade100
-                      : Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            isSnoozed ? Icons.snooze : Icons.timer_outlined,
-                            size: 16,
-                            color: isSnoozed ? Colors.orange.shade900 : Theme.of(context).colorScheme.primary,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            isSnoozed ? 'Snoozed for:' : 'Next in:',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: isSnoozed ? Colors.orange.shade900 : Theme.of(context).colorScheme.onPrimaryContainer,
+              const SizedBox(height: 12),
+              Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: statusBackground,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(statusIcon, size: 18, color: statusForeground),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    statusLabel,
+                                    style: textTheme.labelSmall
+                                        ?.copyWith(color: statusForeground),
+                                  ),
+                                  Text(
+                                    statusValue,
+                                    style: textTheme.titleSmall?.copyWith(
+                                      color: statusForeground,
+                                      fontWeight: FontWeight.bold,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                      Text(
-                        _formatCountdown(timeUntilNext),
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                          color: isSnoozed ? Colors.orange.shade900 : Theme.of(context).colorScheme.primary,
+                          ],
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(width: 12),
+                    if (due != null)
+                      isDue
+                          ? FilledButton.icon(
+                              onPressed: onTaken,
+                              icon: const Icon(Icons.check),
+                              label: Text(isMedication ? 'Taken' : 'Done'),
+                            )
+                          : FilledButton.tonalIcon(
+                              onPressed: onTaken,
+                              icon: const Icon(Icons.check),
+                              label: Text(isMedication ? 'Taken' : 'Done'),
+                            ),
+                  ],
                 ),
-              ],
+              ),
             ],
           ),
         ),
       ),
     );
   }
+}
 
-  DateTime? _calculateNextReminderTime(Reminder reminder) {
-    final now = DateTime.now();
-    if (!reminder.shouldTrigger(now)) return null;
+class _TodayActivity extends StatelessWidget {
+  final List<MedicationLog> logs;
+  const _TodayActivity({required this.logs});
 
-    final lastTrigger = reminder.lastTriggered ?? now;
-    var nextTime = lastTrigger.add(Duration(seconds: reminder.intervalSeconds));
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.watch<ReminderProvider>();
+    final scheme = Theme.of(context).colorScheme;
 
-    while (nextTime.isBefore(now)) {
-      nextTime = nextTime.add(Duration(seconds: reminder.intervalSeconds));
-    }
-
-    if (reminder.isInQuietHours(nextTime)) {
-      if (reminder.quietHoursEnd != null) {
-        nextTime = DateTime(
-          nextTime.year,
-          nextTime.month,
-          nextTime.day,
-          reminder.quietHoursEnd!.hour,
-          reminder.quietHoursEnd!.minute,
-        );
-        if (nextTime.isBefore(now)) {
-          nextTime = nextTime.add(const Duration(days: 1));
-        }
-      }
-    }
-
-    return nextTime;
-  }
-
-  String _formatInterval(int seconds) {
-    if (seconds < 60) {
-      return '$seconds sec';
-    } else if (seconds < 3600) {
-      final minutes = seconds / 60;
-      return '${minutes.toStringAsFixed(minutes % 1 == 0 ? 0 : 1)} min';
-    } else if (seconds < 86400) {
-      final hours = seconds / 3600;
-      return '${hours.toStringAsFixed(hours % 1 == 0 ? 0 : 1)} hr';
-    } else {
-      final days = seconds / 86400;
-      return '${days.toStringAsFixed(days % 1 == 0 ? 0 : 1)} day';
-    }
-  }
-
-  Widget _buildInactiveRemindersSection(ReminderProvider provider) {
-    final inactiveReminders = provider.inactiveReminders;
-
-    if (inactiveReminders.isEmpty) {
-      return const SizedBox.shrink();
+    if (logs.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Text(
+          'Nothing logged yet today.',
+          style: TextStyle(color: scheme.onSurfaceVariant),
+        ),
+      );
     }
 
     return Card(
-      color: Colors.grey.shade100,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Paused Reminders',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+      elevation: 0,
+      color: scheme.surfaceContainerLow,
+      child: Column(
+        children: [
+          for (final log in logs)
+            ListTile(
+              dense: true,
+              leading: LogActionIcon(log.action),
+              title: Text(
+                  provider.reminderById(log.reminderId)?.title ?? 'Reminder'),
+              subtitle: Text([
+                logActionLabel(log.action),
+                if ((log.notes ?? '').isNotEmpty)
+                  log.notes!.replaceFirst('Snoozed for ', ''),
+                if ((log.dosageAmount ?? '').isNotEmpty) log.dosageAmount!,
+              ].join(' · ')),
+              trailing: Text(formatTime(log.timestamp)),
             ),
-            const SizedBox(height: 8),
-            ...inactiveReminders.map((reminder) {
-              return ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(reminder.title),
-                subtitle: Text('Every ${_formatInterval(reminder.intervalSeconds)}'),
-                trailing: IconButton(
-                  icon: const Icon(Icons.play_arrow),
-                  tooltip: 'Resume',
-                  onPressed: () {
-                    provider.resumeWaterReminder(reminder.id!);
-                  },
-                ),
-                onTap: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => ReminderFormScreen(reminder: reminder),
-                    ),
-                  );
-                },
-              );
-            }),
-          ],
-        ),
+        ],
       ),
     );
   }

@@ -23,7 +23,7 @@ class DatabaseService {
 
     return await openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: _createDB,
       onUpgrade: _upgradeDB,
     );
@@ -82,6 +82,17 @@ class DatabaseService {
         ''');
       }
     }
+    if (oldVersion < 7) {
+      // Snooze is now stored explicitly instead of by back-dating lastTriggered.
+      if (!await _columnExists(db, 'reminders', 'snoozedUntil')) {
+        await db.execute('ALTER TABLE reminders ADD COLUMN snoozedUntil TEXT');
+      }
+      // Foreign keys are not enforced, so deleted reminders left logs behind.
+      await db.execute('''
+        DELETE FROM medication_logs
+        WHERE reminderId NOT IN (SELECT id FROM reminders)
+      ''');
+    }
   }
 
   Future<void> _createDB(Database db, int version) async {
@@ -110,6 +121,7 @@ class DatabaseService {
         quietHoursStart TEXT,
         quietHoursEnd TEXT,
         lastTriggered TEXT,
+        snoozedUntil TEXT,
         waterBehavior TEXT,
         trackHistory INTEGER NOT NULL DEFAULT 1,
         notificationSound TEXT,
@@ -242,13 +254,13 @@ class DatabaseService {
     );
   }
 
-  Future<int> deleteReminder(int id) async {
+  /// Deletes the reminder and its history.
+  Future<void> deleteReminder(int id) async {
     final db = await database;
-    return db.delete(
-      'reminders',
-      where: 'id = ?',
-      whereArgs: [id],
-    );
+    await db.transaction((txn) async {
+      await txn.delete('medication_logs', where: 'reminderId = ?', whereArgs: [id]);
+      await txn.delete('reminders', where: 'id = ?', whereArgs: [id]);
+    });
   }
 
   // MedicationLog CRUD operations
@@ -325,7 +337,7 @@ class DatabaseService {
     final db = await database;
     final result = await db.query('app_settings', where: 'id = ?', whereArgs: [1]);
     if (result.isEmpty) {
-      final defaultSettings = AppSettings();
+      const defaultSettings = AppSettings();
       await db.insert('app_settings', {'id': 1, ...defaultSettings.toMap()});
       return defaultSettings;
     }

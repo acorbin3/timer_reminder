@@ -1,10 +1,13 @@
 import 'package:flutter/foundation.dart';
+
+import '../models/app_settings.dart';
+import '../models/medication_log.dart';
 import '../models/reminder.dart';
 import '../models/reminder_type.dart';
-import '../models/medication_log.dart';
-import '../models/app_settings.dart';
-import '../services/reminder_service.dart';
 import '../services/database_service.dart';
+import '../services/notification_service.dart';
+import '../services/reminder_service.dart';
+import '../services/schedule_calculator.dart';
 
 class ReminderProvider with ChangeNotifier {
   final _reminderService = ReminderService.instance;
@@ -12,33 +15,99 @@ class ReminderProvider with ChangeNotifier {
 
   List<Reminder> _reminders = [];
   List<ReminderType> _reminderTypes = [];
-  List<MedicationLog> _todayLogs = [];
   List<MedicationLog> _allLogs = [];
+  AppSettings _settings = const AppSettings();
 
-  bool _isLoading = false;
+  bool _hasLoaded = false;
+  bool _notificationsEnabled = true;
+  String? _loadError;
 
   List<Reminder> get reminders => _reminders;
   List<ReminderType> get reminderTypes => _reminderTypes;
-  List<MedicationLog> get todayLogs => _todayLogs;
   List<MedicationLog> get allLogs => _allLogs;
-  bool get isLoading => _isLoading;
+  AppSettings get settings => _settings;
+
+  /// False until the first load finishes. Later reloads keep the old data on
+  /// screen, so the UI does not flash a spinner on every change.
+  bool get hasLoaded => _hasLoaded;
+  bool get notificationsEnabled => _notificationsEnabled;
+  String? get loadError => _loadError;
+
+  List<MedicationLog> get todayLogs {
+    final now = DateTime.now();
+    final startOfDay = DateTime(now.year, now.month, now.day);
+    return _allLogs.where((l) => !l.timestamp.isBefore(startOfDay)).toList();
+  }
 
   Future<void> loadData() async {
-    _isLoading = true;
-    notifyListeners();
-
     try {
-      _reminders = await _reminderService.getAllReminders();
-      _reminderTypes = await _db.getAllReminderTypes();
-      _todayLogs = await _reminderService.getTodayLogs();
-      _allLogs = await _reminderService.getAllLogs();
+      final reminders = await _db.getAllReminders();
+      final types = await _db.getAllReminderTypes();
+      final logs = await _db.getAllLogs();
+      final settings = await _db.getSettings();
+      _reminders = reminders;
+      _reminderTypes = types;
+      _allLogs = logs;
+      _settings = settings;
+      _loadError = null;
     } catch (e) {
       debugPrint('Error loading data: $e');
+      _loadError = 'Could not load your reminders.';
     } finally {
-      _isLoading = false;
+      _hasLoaded = true;
       notifyListeners();
     }
   }
+
+  Future<void> refreshNotificationStatus() async {
+    final enabled =
+        await NotificationService.instance.areNotificationsEnabled();
+    if (enabled != _notificationsEnabled) {
+      _notificationsEnabled = enabled;
+      notifyListeners();
+    }
+  }
+
+  Future<void> requestNotificationPermission() async {
+    await NotificationService.instance.requestPermissions();
+    await refreshNotificationStatus();
+  }
+
+  // --- Timing ------------------------------------------------------------
+
+  DateTime? dueTimeFor(Reminder reminder, [DateTime? now]) =>
+      ScheduleCalculator.dueTime(
+        reminder,
+        now ?? DateTime.now(),
+        settings: _settings,
+      );
+
+  bool isDueNow(Reminder reminder, [DateTime? now]) =>
+      ScheduleCalculator.isDueNow(
+        reminder,
+        now ?? DateTime.now(),
+        settings: _settings,
+      );
+
+  QuietWindow? quietWindowFor(Reminder reminder) =>
+      ScheduleCalculator.quietWindow(reminder, _settings);
+
+  /// Reminders that are due and waiting for the user, longest waiting first.
+  List<Reminder> dueReminders([DateTime? now]) {
+    final at = now ?? DateTime.now();
+    final due = _reminders.where((r) => isDueNow(r, at)).toList();
+    due.sort((a, b) => dueTimeFor(a, at)!.compareTo(dueTimeFor(b, at)!));
+    return due;
+  }
+
+  Reminder? reminderById(int id) {
+    for (final reminder in _reminders) {
+      if (reminder.id == id) return reminder;
+    }
+    return null;
+  }
+
+  // --- Reminders ---------------------------------------------------------
 
   Future<void> addReminder(Reminder reminder) async {
     await _reminderService.createReminder(reminder);
@@ -55,13 +124,18 @@ class ReminderProvider with ChangeNotifier {
     await loadData();
   }
 
-  Future<void> markTaken(int reminderId, {String? notes, String? dosageAmount}) async {
-    await _reminderService.markReminderTaken(
+  Future<MedicationLog?> markTaken(
+    int reminderId, {
+    String? notes,
+    String? dosageAmount,
+  }) async {
+    final log = await _reminderService.markReminderTaken(
       reminderId,
       notes: notes,
       dosageAmount: dosageAmount,
     );
     await loadData();
+    return log;
   }
 
   Future<void> skipReminder(int reminderId) async {
@@ -74,103 +148,107 @@ class ReminderProvider with ChangeNotifier {
     await loadData();
   }
 
-  Future<void> resumeWaterReminder(int reminderId) async {
-    await _reminderService.resumeWaterReminder(reminderId);
+  Future<void> restartTimer(int reminderId) async {
+    await _reminderService.restartTimer(reminderId);
     await loadData();
   }
 
-  /// Mark a reminder as awaiting acknowledgment (called when alarm fires)
-  Future<void> markAwaitingAcknowledgment(int reminderId) async {
-    await _reminderService.markAwaitingAcknowledgment(reminderId);
+  Future<void> setActive(int reminderId, bool active) async {
+    await _reminderService.setActive(reminderId, active);
     await loadData();
   }
 
-  /// Clear awaiting acknowledgment flag (called when alarm screen is dismissed without action)
-  Future<void> clearAwaitingAcknowledgment(int reminderId) async {
-    await _reminderService.clearAwaitingAcknowledgment(reminderId);
+  /// Undoes an action by restoring the reminder and removing its log entry.
+  Future<void> restore(Reminder previous, MedicationLog? log) async {
+    await _reminderService.restore(previous, log);
     await loadData();
   }
 
-  /// Clear all awaiting acknowledgment flags (called on manual refresh)
-  Future<void> clearAllAwaitingAcknowledgments() async {
-    await _reminderService.clearAllAwaitingAcknowledgments();
+  Future<void> applyNotificationEvent(NotificationEvent event) async {
+    await _reminderService.applyEvent(event);
     await loadData();
   }
 
-  Future<ReminderType?> addReminderType(ReminderType type) async {
-    final createdType = await _db.createReminderType(type);
-    await loadData();
-    return createdType;
+  Future<void> rescheduleAllReminders({bool cancelExisting = true}) async {
+    await _reminderService.rescheduleAll(cancelExisting: cancelExisting);
   }
 
-  Future<void> updateReminderType(ReminderType type) async {
-    await _db.updateReminderType(type);
-    await loadData();
-  }
-
-  Future<void> deleteReminderType(int typeId) async {
-    await _db.deleteReminderType(typeId);
-    await loadData();
-  }
+  // --- Types -------------------------------------------------------------
 
   ReminderType? getReminderTypeById(int id) {
-    try {
-      return _reminderTypes.firstWhere((type) => type.id == id);
-    } catch (e) {
-      return null;
+    for (final type in _reminderTypes) {
+      if (type.id == id) return type;
     }
+    return null;
   }
+
+  ReminderCategory categoryOf(Reminder reminder) =>
+      getReminderTypeById(reminder.reminderTypeId)?.category ??
+      ReminderCategory.custom;
+
+  /// The type to file a reminder of [category] under, created on first use.
+  Future<int> typeIdForCategory(ReminderCategory category) async {
+    for (final type in _reminderTypes) {
+      if (type.category == category && type.id != null) return type.id!;
+    }
+    final created = await _db.createReminderType(switch (category) {
+      ReminderCategory.medication => ReminderType(
+          name: 'Medication',
+          category: category,
+          color: '#FF5722',
+          priority: 10,
+        ),
+      ReminderCategory.water => ReminderType(
+          name: 'Water',
+          category: category,
+          color: '#2196F3',
+          priority: 1,
+        ),
+      ReminderCategory.custom => ReminderType(
+          name: 'Reminder',
+          category: category,
+          color: '#607D8B',
+          priority: 5,
+        ),
+    });
+    _reminderTypes = [..._reminderTypes, created];
+    return created.id!;
+  }
+
+  // --- Logs --------------------------------------------------------------
 
   List<MedicationLog> getLogsForReminder(int reminderId) {
     return _allLogs.where((log) => log.reminderId == reminderId).toList();
   }
 
-  Future<AppSettings> getSettings() async {
-    return await _db.getSettings();
+  /// The most recent time this reminder was marked taken.
+  MedicationLog? lastTakenLog(int reminderId) {
+    for (final log in _allLogs) {
+      if (log.reminderId == reminderId && log.action == LogAction.taken) {
+        return log;
+      }
+    }
+    return null;
   }
+
+  Future<void> deleteLog(int logId) async {
+    await _db.deleteLog(logId);
+    await loadData();
+  }
+
+  // --- Settings ----------------------------------------------------------
 
   Future<void> updateSettings(AppSettings settings) async {
     await _db.updateSettings(settings);
+    _settings = settings;
     notifyListeners();
+    // Global quiet hours change when every reminder may alert.
+    await _reminderService.rescheduleAll();
   }
 
-  List<Reminder> get activeReminders {
-    return _reminders.where((r) => r.isActive).toList();
-  }
+  List<Reminder> get activeReminders =>
+      _reminders.where((r) => r.isActive).toList();
 
-  List<Reminder> get inactiveReminders {
-    return _reminders.where((r) => !r.isActive).toList();
-  }
-
-  List<MedicationLog> get missedDoses {
-    final now = DateTime.now();
-    final missed = <MedicationLog>[];
-
-    for (final reminder in _reminders.where((r) => r.isActive)) {
-      final lastLog = _todayLogs
-          .where((log) => log.reminderId == reminder.id && log.action == LogAction.taken)
-          .toList();
-
-      if (lastLog.isEmpty && reminder.lastTriggered != null) {
-        final timeSinceLastTrigger = now.difference(reminder.lastTriggered!);
-        if (timeSinceLastTrigger.inSeconds > reminder.intervalSeconds * 1.5) {
-          missed.add(MedicationLog(
-            reminderId: reminder.id!,
-            timestamp: reminder.lastTriggered!,
-            action: LogAction.skipped,
-            notes: 'Potentially missed',
-          ));
-        }
-      }
-    }
-
-    return missed;
-  }
-
-  /// Reschedule all active reminders - useful after app restart or resume
-  Future<void> rescheduleAllReminders() async {
-    print('[PROVIDER] Rescheduling all active reminders...');
-    await _reminderService.checkAndScheduleReminders();
-    print('[PROVIDER] ✓ All reminders rescheduled');
-  }
+  List<Reminder> get inactiveReminders =>
+      _reminders.where((r) => !r.isActive).toList();
 }
