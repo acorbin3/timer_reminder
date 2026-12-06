@@ -58,8 +58,9 @@ lib/
 │   ├── reminder_form_screen.dart # Add/edit reminders
 │   ├── history_screen.dart    # View all medication logs
 │   └── settings_screen.dart   # App settings
+├── data/common_medicines.dart # Medicine names suggested while typing, and the matching rules
 ├── utils/formatters.dart      # Interval, countdown and time formatting
-└── widgets/                   # Reusable components (medication chips, log icons)
+└── widgets/                   # Reusable components (medication chips, log icons, medicine autocomplete field)
 ```
 
 ### Key Dependencies

@@ -11,6 +11,7 @@ import '../models/reminder.dart';
 import '../models/reminder_type.dart';
 import '../providers/reminder_provider.dart';
 import '../utils/formatters.dart';
+import '../widgets/medicine_autocomplete_field.dart';
 
 enum IntervalUnit {
   seconds(1, 'Seconds'),
@@ -358,8 +359,10 @@ class _ReminderFormScreenState extends State<ReminderFormScreen> {
               ),
             ),
             const SizedBox(height: 16),
-            TextFormField(
+            MedicineAutocompleteField(
               controller: _titleController,
+              // Medicine names are only suggested for medication reminders.
+              enabled: isMedication,
               textCapitalization: TextCapitalization.sentences,
               textInputAction: TextInputAction.next,
               decoration: InputDecoration(
@@ -381,9 +384,9 @@ class _ReminderFormScreenState extends State<ReminderFormScreen> {
             ),
             if (isMedication) ...[
               const SizedBox(height: 16),
-              TextFormField(
+              MedicineAutocompleteField(
                 controller: _optionsController,
-                textCapitalization: TextCapitalization.words,
+                commaSeparated: true,
                 decoration: const InputDecoration(
                   labelText: 'Medications to choose from (optional)',
                   hintText: 'Tylenol, Ibuprofen',
